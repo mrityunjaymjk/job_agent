@@ -872,6 +872,30 @@ def safe_check_checkboxes(page, logs: Optional[List[str]] = None) -> int:
         pass
     return checked
 
+def parse_salary_to_annual_number(sal_str: str) -> str:
+    """Parses salary string (e.g. '3.2 LPA', '₹3.2 LPA', '3.2L', '320000') into numeric integer annual rupees or dollars."""
+    if not sal_str:
+        return "320000"
+    s = sal_str.lower().strip()
+    lakh_match = re.search(r'([\d\.]+)\s*(?:lpa|lac|lakh|l\b)', s)
+    if lakh_match:
+        try:
+            val = float(lakh_match.group(1))
+            return str(int(val * 100000))
+        except Exception:
+            pass
+    dec_match = re.search(r'^[\s₹$]*([\d\.]+)[\s₹$]*$', s)
+    if dec_match:
+        try:
+            val = float(dec_match.group(1))
+            if val < 100:
+                return str(int(val * 100000))
+            return str(int(val))
+        except Exception:
+            pass
+    digits = re.sub(r'[^\d]', '', s)
+    return digits or "320000"
+
 def fill_all_step_fields(
     page, 
     resume_data: Dict[str, Any], 
@@ -903,8 +927,8 @@ def fill_all_step_fields(
     clean_years_num = re.findall(r'\d+', years_exp)
     years_num_str = clean_years_num[0] if clean_years_num else "4"
 
-    salary = db.get_setting("expected_salary", "$120,000 / yr")
-    clean_salary_num = re.sub(r'[^\d]', '', salary) or "120000"
+    salary = db.get_setting("expected_salary", "₹3.2 LPA")
+    clean_salary_num = parse_salary_to_annual_number(salary)
 
     notice_period = db.get_setting("notice_period", "Immediate (2 weeks)")
     why_us = answers.get("Why do you want to work here?", "")
@@ -1133,6 +1157,47 @@ def take_confirmation_screenshot(page, job_id: str, logs: Optional[List[str]] = 
     except Exception:
         return None
 
+def bring_browser_to_front_os(page=None, title_hint=""):
+    """
+    Brings both the Playwright tab and the native OS Chrome/Chromium window to the absolute front on Windows.
+    Ensures that when human verification or a CAPTCHA appears, the user immediately sees the window on their screen.
+    """
+    try:
+        if page and not page.is_closed():
+            page.bring_to_front()
+    except Exception:
+        pass
+
+    if os.name == "nt":
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            found_hwnds = []
+
+            def enum_proc(hwnd, lParam):
+                if user32.IsWindowVisible(hwnd):
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    if length > 0:
+                        buff = ctypes.create_unicode_buffer(length + 1)
+                        user32.GetWindowTextW(hwnd, buff, length + 1)
+                        title = buff.value.lower()
+                        keywords = ["chrome", "chromium", "indeed", "cloudflare", "verification", "security check", "turnstile", "keka"]
+                        if any(k in title for k in keywords) or (title_hint and title_hint.lower() in title):
+                            found_hwnds.append(hwnd)
+                return True
+
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_int, ctypes.c_int)
+            user32.EnumWindows(WNDENUMPROC(enum_proc), 0)
+
+            for hwnd in found_hwnds:
+                try:
+                    user32.ShowWindow(hwnd, 9)  # 9 = SW_RESTORE
+                    user32.SetForegroundWindow(hwnd)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
 def detect_captcha(page) -> Dict[str, Any]:
     """
     Detects if a CAPTCHA, Cloudflare Turnstile, reCAPTCHA, hCaptcha, Arkose / FunCAPTCHA,
@@ -1143,6 +1208,17 @@ def detect_captcha(page) -> Dict[str, Any]:
     try:
         if page.is_closed():
             return {"has_captcha": False, "type": "", "details": "Page is closed"}
+
+        # Check for static 403 Forbidden Access dead-ends (HTTP errors, not solvable CAPTCHAs)
+        curr_url = (page.url or "").lower()
+        page_title = (page.title() or "").lower()
+        if "403.html" in curr_url or ("403" in page_title and "forbidden" in page_title):
+            return {
+                "has_captcha": False, 
+                "is_forbidden_403": True, 
+                "type": "403 Forbidden Access", 
+                "details": f"Employer portal access forbidden: {page.url}"
+            }
 
         # 1. Check known CAPTCHA and bot challenge iframes
         iframe_patterns = [
@@ -1232,28 +1308,26 @@ def detect_captcha(page) -> Dict[str, Any]:
 def handle_captcha_handover(
     page, 
     logs: Optional[List[str]] = None, 
-    timeout_seconds: int = 35,
+    timeout_seconds: int = 45,
     progress_callback: Optional[Any] = None
 ) -> bool:
     """
     Hands over control to the user when a CAPTCHA or security verification is detected:
-    1. Pops the browser window to the front on the user's screen.
+    1. Pops the native browser window to the absolute front on the user's screen.
     2. Emits an audible system alert chime on Windows.
-    3. Informs the user clearly in logs that control is handed over to them.
-    4. Automatically polls every 1.2 seconds for the CAPTCHA to be resolved.
+    3. Informs the user clearly in logs and UI popup that control is handed over to them.
+    4. Automatically polls every 1.2 seconds for the challenge to be resolved.
     5. The moment the user solves it and the challenge clears, resumes autonomous execution seamlessly!
     """
     detection = detect_captcha(page)
-    if not detection["has_captcha"]:
+    if not detection.get("has_captcha"):
         return True
 
     captcha_name = detection.get("type", "Security Check")
+    challenge_url = page.url or ""
 
-    # 1. Bring browser window to front
-    try:
-        page.bring_to_front()
-    except Exception:
-        pass
+    # 1. Bring native OS browser window to the absolute front
+    bring_browser_to_front_os(page, title_hint=page.title())
 
     # 2. Sound audible alert
     try:
@@ -1263,13 +1337,13 @@ def handle_captcha_handover(
         pass
 
     # 3. Log clear handover instructions
-    handover_msg_1 = f"🚨 [ACTION REQUIRED] {captcha_name} detected on screen!"
-    handover_msg_2 = "🎮 GIVING CHARGE TO YOUR HANDS: Please click or solve the CAPTCHA in the opened browser window."
+    handover_msg_1 = f"🚨 [ACTION REQUIRED] {captcha_name} detected on page!"
+    handover_msg_2 = f"🎮 GIVING CHARGE TO YOUR HANDS: Please click or solve the challenge in the opened Chrome window: {challenge_url}"
     handover_msg_3 = f"⏳ Automation paused. Waiting for you to pass it (auto-resumes the instant you finish)..."
     
     if progress_callback:
         try:
-            progress_callback(f"🚨 {captcha_name} Active", "Browser window in front — please solve verification in Chrome")
+            progress_callback(f"🚨 {captcha_name} Active", f"Browser window in front — please solve verification in Chrome | URL:{challenge_url}")
         except Exception:
             pass
     if logs is not None:
@@ -1292,21 +1366,28 @@ def handle_captcha_handover(
             if not check["has_captcha"]:
                 if logs is not None:
                     logs.append("🎉 CAPTCHA solved & passed! Taking back charge and resuming auto-apply...")
+                if progress_callback:
+                    try:
+                        progress_callback("✅ Verification Passed", "Continuing application flow...")
+                    except Exception:
+                        pass
                 # Allow DOM to stabilize after human interaction
                 time.sleep(2.5)
                 return True
 
-            # Periodic log update every 15 seconds
+            # Periodic log update every 6 seconds
             elapsed = time.time() - start_time
-            if time.time() - last_reminder >= 8:
+            if time.time() - last_reminder >= 6:
                 rem = max(0, int(timeout_seconds - elapsed))
                 if logs is not None:
                     logs.append(f"⏳ Waiting for you to solve the challenge... ({rem}s remaining)")
                 if progress_callback:
                     try:
-                        progress_callback("⏳ Waiting for Verification", f"Please solve challenge in browser ({rem}s remaining)")
+                        progress_callback("⏳ Waiting for Verification", f"Please solve challenge in browser ({rem}s remaining) | URL:{challenge_url}")
                     except Exception:
                         pass
+                # Keep bringing browser window to the front
+                bring_browser_to_front_os(page, title_hint=page.title())
                 last_reminder = time.time()
 
             time.sleep(1.2)
@@ -1341,10 +1422,8 @@ def handle_login_handover(page, platform: str, logs: Optional[List[str]] = None,
     """
     Hands over browser to user to complete one-time login; saves cookies permanently to disk.
     """
-    try:
-        page.bring_to_front()
-    except Exception:
-        pass
+    challenge_url = page.url or ""
+    bring_browser_to_front_os(page, title_hint=page.title())
     try:
         import winsound
         winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
@@ -1353,12 +1432,12 @@ def handle_login_handover(page, platform: str, logs: Optional[List[str]] = None,
 
     if progress_callback:
         try:
-            progress_callback(f"🔑 {platform} Sign-In Required", "Browser in front — please log in (cookies saved permanently)")
+            progress_callback(f"🔑 {platform} Sign-In Required", f"Browser in front — please log in (cookies saved permanently) | URL:{challenge_url}")
         except Exception:
             pass
     if logs is not None:
         logs.append(f"🔑 [ACTION REQUIRED] {platform} Sign-In Required!")
-        logs.append("🎮 GIVING CHARGE TO YOUR HANDS: Please sign in to your account in the opened window.")
+        logs.append(f"🎮 GIVING CHARGE TO YOUR HANDS: Please sign in to your account in the opened window: {challenge_url}")
         logs.append(f"💾 Your session & cookies will be permanently remembered! Auto-apply resumes once you log in (Timeout: {timeout_seconds}s)...")
 
     start_time = time.time()
@@ -1380,9 +1459,10 @@ def handle_login_handover(page, platform: str, logs: Optional[List[str]] = None,
                     logs.append(f"⏳ Waiting for your login in the browser window... ({rem}s remaining)")
                 if progress_callback:
                     try:
-                        progress_callback(f"⏳ Waiting for {platform} Sign-In", f"Window active ({rem}s remaining)")
+                        progress_callback(f"⏳ Waiting for {platform} Sign-In", f"Window active ({rem}s remaining) | URL:{challenge_url}")
                     except Exception:
                         pass
+                bring_browser_to_front_os(page, title_hint=page.title())
                 last_reminder = time.time()
             time.sleep(1.5)
         except Exception:
@@ -1446,6 +1526,8 @@ def auto_apply_to_job(
         return {"success": False, "message": "No application URL available for this job."}
 
     logs = []
+    last_active_url = target_url
+
     def notify(step_name: str, detail: str = ""):
         if progress_callback:
             try:
@@ -1464,6 +1546,7 @@ def auto_apply_to_job(
         api_key=api_key,
         tone="Confident & Professional"
     )
+    notify("✍️ Step 1/5: Application Materials Ready", f"Custom cover letter tailored for {company_name} ({len(tailored_letter)} chars).")
 
     # Initial DB registration (In Progress)
     db.save_or_update_application(
@@ -1496,10 +1579,11 @@ def auto_apply_to_job(
     notify("📄 Step 2/5: Synthesizing ATS Resume", "Crafting executive 1-page PDF aligned with required skills...")
     tailored_resume = generate_tailored_resume_files(resume_data, job_data, api_key=api_key)
     resume_file_path = tailored_resume.get("pdf") or tailored_resume.get("docx")
+    notify("📄 Step 2/5: ATS Resume Generated", f"1-page PDF synthesized ({os.path.basename(resume_file_path) if resume_file_path else 'ready'}).")
 
     user_prefs = {
-        "years_exp": db.get_setting("years_exp", "4+ years"),
-        "expected_salary": db.get_setting("expected_salary", "$120,000 / yr"),
+        "years_exp": db.get_setting("years_exp", "1+ years"),
+        "expected_salary": db.get_setting("expected_salary", "₹3.2 LPA"),
         "work_auth": db.get_setting("work_auth", "Authorized to work"),
         "notice_period": db.get_setting("notice_period", "Immediate (2 weeks)")
     }
@@ -1516,7 +1600,7 @@ def auto_apply_to_job(
         headless_mode = bool(headless)
     else:
         # Defaults to True (Silent background execution, no intrusive desktop popup windows)
-        headless_mode = db.get_setting("browser_headless", "1") == "1" 
+        headless_mode = db.get_setting("browser_headless", "0") == "1" 
 
     notify("🍪 Step 3/5: Browser Profile", "Loading persistent session cache & cookies...")
     logs.append(f"🎯 Target: {job_data['title']} at {job_data['company']}")
@@ -1585,272 +1669,286 @@ def auto_apply_to_job(
                 locale="en-US"
             )
 
-            context.add_init_script("""
-                Object.defineProperty(navigator, 'webdriver', {
-                    get: () => undefined
-                });
-            """)
-            page = context.pages[0] if context.pages else context.new_page()
+        context.add_init_script("""
+            Object.defineProperty(navigator, 'webdriver', {
+                get: () => undefined
+            });
+        """)
+        page = context.pages[0] if context.pages else context.new_page()
 
-            try:
-                notify("🌐 Step 4/5: Launching Browser Context", f"Navigating to {company_name} application page...")
-                page.goto(target_url, timeout=25000, wait_until="domcontentloaded")
-                time.sleep(2.0)
+        try:
+            notify("🌐 Step 4/5: Launching Browser Context", f"Navigating to {company_name} application page...")
+            page.goto(target_url, timeout=25000, wait_until="domcontentloaded")
+            time.sleep(2.0)
 
-                # Check if portal is an aggregator with an external employer apply link
-                outbound = resolve_outbound_aggregator_url(page, logs)
-                if outbound:
-                    notify("🔗 Outbound Employer Portal", f"Following direct link to employer ATS: {outbound[:60]}...")
-                    try:
-                        page.goto(outbound, timeout=25000, wait_until="domcontentloaded")
-                        time.sleep(2.0)
-                    except Exception:
-                        pass
+            # Check if portal is an aggregator with an external employer apply link
+            outbound = resolve_outbound_aggregator_url(page, logs)
+            if outbound:
+                notify("🔗 Outbound Employer Portal", f"Following direct link to employer ATS: {outbound[:60]}...")
+                try:
+                    page.goto(outbound, timeout=25000, wait_until="domcontentloaded")
+                    time.sleep(2.0)
+                except Exception:
+                    pass
 
-                # 🛡️ CAPTCHA Check 1: Initial landing check & handover if challenge present
+            # 🛡️ CAPTCHA Check 1: Initial landing check & handover if challenge present
+            c_stat = detect_captcha(page)
+            if c_stat["has_captcha"]:
+                handle_captcha_handover(page, logs, timeout_seconds=35, progress_callback=notify)
+
+            # Check login wall
+            curr_url = page.url.lower()
+            if "register" in curr_url or "login" in curr_url or "account" in curr_url:
+                logs.append("ℹ️ Application portal requires a login. Using authenticated cached session...")
+                page.bring_to_front()
+            else:
+                logs.append("⚡ Authenticated via cached persistent profile!")
+
+            # Step 0: Click initial Apply button if on a job landing page
+            initial_apply_selectors = [
+                'button:has-text("Easy Apply")',
+                'button.jobs-apply-button',
+                'button[aria-label*="Easy Apply" i]',
+                'a:has-text("Apply to Startup")',
+                'button:has-text("Apply to Startup")',
+                'a:has-text("Apply for this job")',
+                'button:has-text("Apply for this job")',
+                'a:has-text("Apply Now")',
+                'button:has-text("Apply Now")',
+                'button:has-text("Quick Apply")',
+                'a:has-text("Apply")',
+                'button:has-text("Apply")'
+            ]
+            for sel in initial_apply_selectors:
+                try:
+                    loc = page.locator(sel).first
+                    if loc.is_visible(timeout=1000):
+                        loc.click()
+                        logs.append(f"Clicked initial '{sel.replace('button:has-text(', '').replace('a:has-text(', '').rstrip(')')}' button")
+                        time.sleep(2.5)
+
+                        # Check if click opened a new tab/window
+                        new_page = get_active_page(context, page)
+                        if new_page != page:
+                            page = new_page
+                            page.bring_to_front()
+                            logs.append(f"🌐 Application opened in new tab: {page.url[:80]}...")
+                        
+                        # Check login wall
+                        l_stat = detect_login_wall(page)
+                        if l_stat["needs_login"]:
+                            handle_login_handover(page, l_stat["platform"], logs, timeout_seconds=40, progress_callback=notify)
+
+                        # 🛡️ CAPTCHA Check 2: Check if opening application triggered a challenge
+                        c_stat = detect_captcha(page)
+                        if c_stat["has_captcha"]:
+                            handle_captcha_handover(page, logs, timeout_seconds=35, progress_callback=notify)
+                        break
+                except Exception:
+                    continue
+
+            # ================= AUTONOMOUS PROGRESSION LOOP =================
+            # Multi-step forms (Page 1 -> Next -> Page 2 -> Review -> Submit)
+            MAX_WIZARD_STEPS = 8
+            
+            SUBMIT_SELECTORS = [
+                'button:has-text("Submit application")',
+                'button:has-text("Submit Application")',
+                'button:has-text("Submit your application")',
+                'button:has-text("Submit Your Application")',
+                'button:has-text("Send Application")',
+                'button:has-text("Send application")',
+                'button:has-text("Complete Application")',
+                'button[data-testid*="submit" i]',
+                'button[id*="submit" i]',
+                'button[aria-label*="Submit application" i]',
+                'button:has-text("Submit")',
+                'input[type="submit"]'
+            ]
+
+            NEXT_SELECTORS = [
+                'button:has-text("Review your application")',
+                'button:has-text("Review Application")',
+                'button:has-text("Review")',
+                'button:has-text("Next step")',
+                'button:has-text("Next")',
+                'button:has-text("Continue to next step")',
+                'button:has-text("Continue")',
+                'button:has-text("Proceed")',
+                'button[aria-label*="Continue to next step" i]',
+                'button[aria-label*="Continue" i]',
+                'button[aria-label*="Next" i]',
+                'button[aria-label*="Review" i]'
+            ]
+
+            for step_num in range(1, MAX_WIZARD_STEPS + 1):
+                # 🛡️ CAPTCHA Check 3: Check at beginning of wizard step
                 c_stat = detect_captcha(page)
                 if c_stat["has_captcha"]:
                     handle_captcha_handover(page, logs, timeout_seconds=35, progress_callback=notify)
 
-                # Check login wall
-                curr_url = page.url.lower()
-                if "register" in curr_url or "login" in curr_url or "account" in curr_url:
-                    logs.append("ℹ️ Application portal requires a login. Using authenticated cached session...")
-                    page.bring_to_front()
-                else:
-                    logs.append("⚡ Authenticated via cached persistent profile!")
+                # 1. Fill all visible inputs, selects, radios, checkboxes on current step
+                notify(f"📝 Step 5/5: Form Auto-Filler (Page {step_num})", "Detecting and populating application inputs...")
+                stats = fill_all_step_fields(page, resume_data, answers, tailored_letter, resume_file_path, logs, tailored_resume)
+                notify(f"📝 Form Fields Populated (Page {step_num})", f"Filled {stats['inputs']} text fields, {stats['radios']} radios, {stats['selects']} dropdowns")
+                logs.append(f"Step {step_num}: Populated form fields (Inputs: {stats['inputs']}, Radios: {stats['radios']}, Dropdowns: {stats['selects']}, Checkboxes: {stats['checkboxes']}, Files: {stats['files']})")
+                time.sleep(1.2)
 
-                # Step 0: Click initial Apply button if on a job landing page
-                initial_apply_selectors = [
-                    'button:has-text("Easy Apply")',
-                    'button.jobs-apply-button',
-                    'button[aria-label*="Easy Apply" i]',
-                    'a:has-text("Apply to Startup")',
-                    'button:has-text("Apply to Startup")',
-                    'a:has-text("Apply for this job")',
-                    'button:has-text("Apply for this job")',
-                    'a:has-text("Apply Now")',
-                    'button:has-text("Apply Now")',
-                    'button:has-text("Quick Apply")',
-                    'a:has-text("Apply")',
-                    'button:has-text("Apply")'
-                ]
-                for sel in initial_apply_selectors:
-                    try:
-                        loc = page.locator(sel).first
-                        if loc.is_visible(timeout=1000):
-                            loc.click()
-                            logs.append(f"Clicked initial '{sel.replace('button:has-text(', '').replace('a:has-text(', '').rstrip(')')}' button")
-                            time.sleep(2.5)
-
-                            # Check if click opened a new tab/window
-                            new_page = get_active_page(context, page)
-                            if new_page != page:
-                                page = new_page
-                                page.bring_to_front()
-                                logs.append(f"🌐 Application opened in new tab: {page.url[:80]}...")
-                            
-                            # Check login wall
-                            l_stat = detect_login_wall(page)
-                            if l_stat["needs_login"]:
-                                handle_login_handover(page, l_stat["platform"], logs, timeout_seconds=40, progress_callback=notify)
-
-                            # 🛡️ CAPTCHA Check 2: Check if opening application triggered a challenge
-                            c_stat = detect_captcha(page)
-                            if c_stat["has_captcha"]:
-                                handle_captcha_handover(page, logs, timeout_seconds=35, progress_callback=notify)
-                            break
-                    except Exception:
-                        continue
-
-                # ================= AUTONOMOUS PROGRESSION LOOP =================
-                # Multi-step forms (Page 1 -> Next -> Page 2 -> Review -> Submit)
-                MAX_WIZARD_STEPS = 8
-                
-                SUBMIT_SELECTORS = [
-                    'button:has-text("Submit application")',
-                    'button:has-text("Submit Application")',
-                    'button:has-text("Submit your application")',
-                    'button:has-text("Submit Your Application")',
-                    'button:has-text("Send Application")',
-                    'button:has-text("Send application")',
-                    'button:has-text("Complete Application")',
-                    'button[data-testid*="submit" i]',
-                    'button[id*="submit" i]',
-                    'button[aria-label*="Submit application" i]',
-                    'button:has-text("Submit")',
-                    'input[type="submit"]'
-                ]
-
-                NEXT_SELECTORS = [
-                    'button:has-text("Review your application")',
-                    'button:has-text("Review Application")',
-                    'button:has-text("Review")',
-                    'button:has-text("Next step")',
-                    'button:has-text("Next")',
-                    'button:has-text("Continue to next step")',
-                    'button:has-text("Continue")',
-                    'button:has-text("Proceed")',
-                    'button[aria-label*="Continue to next step" i]',
-                    'button[aria-label*="Continue" i]',
-                    'button[aria-label*="Next" i]',
-                    'button[aria-label*="Review" i]'
-                ]
-
-                for step_num in range(1, MAX_WIZARD_STEPS + 1):
-                    # 🛡️ CAPTCHA Check 3: Check at beginning of wizard step
-                    c_stat = detect_captcha(page)
-                    if c_stat["has_captcha"]:
-                        handle_captcha_handover(page, logs, timeout_seconds=35, progress_callback=notify)
-
-                    # 1. Fill all visible inputs, selects, radios, checkboxes on current step
-                    notify(f"📝 Step 5/5: Form Auto-Filler (Page {step_num})", "Detecting and populating application inputs...")
-                    stats = fill_all_step_fields(page, resume_data, answers, tailored_letter, resume_file_path, logs, tailored_resume)
-                    notify(f"📝 Form Fields Populated (Page {step_num})", f"Filled {stats['inputs']} text fields, {stats['radios']} radios, {stats['selects']} dropdowns")
-                    logs.append(f"Step {step_num}: Populated form fields (Inputs: {stats['inputs']}, Radios: {stats['radios']}, Dropdowns: {stats['selects']}, Checkboxes: {stats['checkboxes']}, Files: {stats['files']})")
-                    time.sleep(1.2)
-
-                    # 2. Check if a final Submit button is present and active!
-                    submit_clicked = False
-                    if auto_submit:
-                        for sub_sel in SUBMIT_SELECTORS:
-                            try:
-                                sub_btn = page.locator(sub_sel).first
-                                if sub_btn.is_visible(timeout=800) and sub_btn.is_enabled():
-                                    logs.append(f"🚀 Found final submission button ('{sub_sel}')! Executing SUBMIT click...")
-                                    sub_btn.click()
-                                    submit_clicked = True
-                                    time.sleep(3)
-                                    
-                                    # 🛡️ CAPTCHA Check 4: Check if submit click triggered a verification modal
-                                    c_stat = detect_captcha(page)
-                                    if c_stat["has_captcha"]:
-                                        handle_captcha_handover(page, logs, timeout_seconds=90)
-                                    time.sleep(1)
-                                    break
-                            except Exception:
-                                continue
-
-                        if submit_clicked:
-                            # Verify submission success
-                            is_submitted = detect_submission_success(page, target_url, logs)
-                            proof_screenshot = take_confirmation_screenshot(page, job_data.get("id", "job"), logs)
-                            current_time_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-
-                            if is_submitted:
-                                db.save_or_update_application(
-                                    job_id=job_data["id"],
-                                    job_title=job_data["title"],
-                                    company=job_data["company"],
-                                    apply_url=target_url,
-                                    status="Applied",
-                                    cover_letter=tailored_letter,
-                                    applied_date=current_time_str
-                                )
-                                logs.append("🎉 Application GENUINELY SUBMITTED & CONFIRMED by platform!")
-                                logs.append(f"✅ Application Tracker updated: Status = 'Applied' ({current_time_str})")
-                                logs.append(f"📧 Confirmation / revert email will be delivered to: {candidate_email}")
-                                break
-                            else:
-                                db.save_or_update_application(
-                                    job_id=job_data["id"],
-                                    job_title=job_data["title"],
-                                    company=job_data["company"],
-                                    apply_url=target_url,
-                                    status="Needs Review",
-                                    cover_letter=tailored_letter
-                                )
-                                logs.append("⚠️ Submit was clicked, but platform confirmation receipt was not detected.")
-                                logs.append("📋 Tracker updated to 'Needs Review' (to prevent false 'Applied' without revert email).")
-                                logs.append("💡 Browser window kept open so you can review or complete remaining steps.")
-                                page.bring_to_front()
-                                break
-
-                    # 3. If not submitted, check if there's a NEXT / CONTINUE button to advance
-                    next_clicked = False
-                    for next_sel in NEXT_SELECTORS:
+                # 2. Check if a final Submit button is present and active!
+                submit_clicked = False
+                if auto_submit:
+                    for sub_sel in SUBMIT_SELECTORS:
                         try:
-                            next_btn = page.locator(next_sel).first
-                            if next_btn.is_visible(timeout=800) and next_btn.is_enabled():
-                                logs.append(f"Advancing wizard: Clicked '{next_sel}'...")
-                                next_btn.click()
-                                next_clicked = True
-                                time.sleep(2)
+                            sub_btn = page.locator(sub_sel).first
+                            if sub_btn.is_visible(timeout=800) and sub_btn.is_enabled():
+                                logs.append(f"🚀 Found final submission button ('{sub_sel}')! Executing SUBMIT click...")
+                                sub_btn.click()
+                                submit_clicked = True
+                                time.sleep(3)
                                 
-                                # 🛡️ CAPTCHA Check 5: Check if advancing wizard triggered a challenge
+                                # 🛡️ CAPTCHA Check 4: Check if submit click triggered a verification modal
                                 c_stat = detect_captcha(page)
                                 if c_stat["has_captcha"]:
-                                    handle_captcha_handover(page, logs, timeout_seconds=35, progress_callback=notify)
-                                time.sleep(0.5)
+                                    handle_captcha_handover(page, logs, timeout_seconds=90)
+                                time.sleep(1)
                                 break
                         except Exception:
                             continue
 
-                    if not next_clicked and not submit_clicked:
-                        # Re-check if submit button became visible after fields settled
-                        if auto_submit:
-                            for sub_sel in SUBMIT_SELECTORS:
-                                try:
-                                    sub_btn = page.locator(sub_sel).first
-                                    if sub_btn.is_visible(timeout=1000):
-                                        logs.append(f"🚀 Triggering final Submit click...")
-                                        sub_btn.click()
-                                        submit_clicked = True
-                                        time.sleep(4)
-                                        
-                                        c_stat = detect_captcha(page)
-                                        if c_stat["has_captcha"]:
-                                            handle_captcha_handover(page, logs, timeout_seconds=35, progress_callback=notify)
-                                            
-                                        is_submitted = detect_submission_success(page, target_url, logs)
-                                        proof_screenshot = take_confirmation_screenshot(page, job_data.get("id", "job"), logs)
-                                        current_time_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    if submit_clicked:
+                        # Verify submission success
+                        is_submitted = detect_submission_success(page, target_url, logs)
+                        proof_screenshot = take_confirmation_screenshot(page, job_data.get("id", "job"), logs)
+                        current_time_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
-                                        if is_submitted:
-                                            db.save_or_update_application(
-                                                job_id=job_data["id"],
-                                                job_title=job_data["title"],
-                                                company=job_data["company"],
-                                                apply_url=target_url,
-                                                status="Applied",
-                                                cover_letter=tailored_letter,
-                                                applied_date=current_time_str
-                                            )
-                                            logs.append("🎉 Application SUBMITTED & CONFIRMED by platform!")
-                                            logs.append(f"📧 Confirmation / revert email will be sent to: {candidate_email}")
-                                        else:
-                                            db.save_or_update_application(
-                                                job_id=job_data["id"],
-                                                job_title=job_data["title"],
-                                                company=job_data["company"],
-                                                apply_url=target_url,
-                                                status="Needs Review",
-                                                cover_letter=tailored_letter
-                                            )
-                                            logs.append("⚠️ Submit clicked, but platform confirmation receipt was not detected.")
-                                            logs.append("📋 Marked as 'Needs Review' so you can verify in the opened browser window.")
-                                        break
-                                except Exception:
-                                    continue
-                        break
-
-                # If Co-Pilot Assist mode, wait for user to review and submit manually
-                if not auto_submit:
-                    notify("👀 Browser Opened for Review", "Form pre-filled! Please review and submit in Chrome.")
-                    logs.append("👀 Screen popped up for you! Form is pre-filled. Please review and click Submit when ready.")
-                    page.bring_to_front()
-                    start_wait = time.time()
-                    while time.time() - start_wait < keep_open_seconds:
-                        try:
-                            if page.is_closed():
-                                logs.append("Window closed by user.")
-                                break
-                            time.sleep(1)
-                        except Exception:
+                        if is_submitted:
+                            db.save_or_update_application(
+                                job_id=job_data["id"],
+                                job_title=job_data["title"],
+                                company=job_data["company"],
+                                apply_url=target_url,
+                                status="Applied",
+                                cover_letter=tailored_letter,
+                                applied_date=current_time_str
+                            )
+                            logs.append("🎉 Application GENUINELY SUBMITTED & CONFIRMED by platform!")
+                            logs.append(f"✅ Application Tracker updated: Status = 'Applied' ({current_time_str})")
+                            logs.append(f"📧 Confirmation / revert email will be delivered to: {candidate_email}")
+                            break
+                        else:
+                            db.save_or_update_application(
+                                job_id=job_data["id"],
+                                job_title=job_data["title"],
+                                company=job_data["company"],
+                                apply_url=target_url,
+                                status="Needs Review",
+                                cover_letter=tailored_letter
+                            )
+                            logs.append("⚠️ Submit was clicked, but platform confirmation receipt was not detected.")
+                            logs.append("📋 Tracker updated to 'Needs Review' (to prevent false 'Applied' without revert email).")
+                            logs.append("💡 Browser window kept open so you can review or complete remaining steps.")
+                            page.bring_to_front()
                             break
 
-                # Ensure DB record is never left hanging as 'In Progress'
-                if not is_submitted:
+                # 3. If not submitted, check if there's a NEXT / CONTINUE button to advance
+                next_clicked = False
+                for next_sel in NEXT_SELECTORS:
+                    try:
+                        next_btn = page.locator(next_sel).first
+                        if next_btn.is_visible(timeout=800) and next_btn.is_enabled():
+                            logs.append(f"Advancing wizard: Clicked '{next_sel}'...")
+                            next_btn.click()
+                            next_clicked = True
+                            time.sleep(2)
+                            
+                            # 🛡️ CAPTCHA Check 5: Check if advancing wizard triggered a challenge
+                            c_stat = detect_captcha(page)
+                            if c_stat["has_captcha"]:
+                                handle_captcha_handover(page, logs, timeout_seconds=35, progress_callback=notify)
+                            time.sleep(0.5)
+                            break
+                    except Exception:
+                        continue
+
+                if not next_clicked and not submit_clicked:
+                    # Re-check if submit button became visible after fields settled
+                    if auto_submit:
+                        for sub_sel in SUBMIT_SELECTORS:
+                            try:
+                                sub_btn = page.locator(sub_sel).first
+                                if sub_btn.is_visible(timeout=1000):
+                                    logs.append(f"🚀 Triggering final Submit click...")
+                                    sub_btn.click()
+                                    submit_clicked = True
+                                    time.sleep(4)
+                                    
+                                    c_stat = detect_captcha(page)
+                                    if c_stat["has_captcha"]:
+                                        handle_captcha_handover(page, logs, timeout_seconds=35, progress_callback=notify)
+                                        
+                                    is_submitted = detect_submission_success(page, target_url, logs)
+                                    proof_screenshot = take_confirmation_screenshot(page, job_data.get("id", "job"), logs)
+                                    current_time_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+                                    if is_submitted:
+                                        db.save_or_update_application(
+                                            job_id=job_data["id"],
+                                            job_title=job_data["title"],
+                                            company=job_data["company"],
+                                            apply_url=target_url,
+                                            status="Applied",
+                                            cover_letter=tailored_letter,
+                                            applied_date=current_time_str
+                                        )
+                                        logs.append("🎉 Application SUBMITTED & CONFIRMED by platform!")
+                                        logs.append(f"📧 Confirmation / revert email will be sent to: {candidate_email}")
+                                    else:
+                                        db.save_or_update_application(
+                                            job_id=job_data["id"],
+                                            job_title=job_data["title"],
+                                            company=job_data["company"],
+                                            apply_url=target_url,
+                                            status="Needs Review",
+                                            cover_letter=tailored_letter
+                                        )
+                                        logs.append("⚠️ Submit clicked, but platform confirmation receipt was not detected.")
+                                        logs.append("📋 Marked as 'Needs Review' so you can verify in the opened browser window.")
+                                    break
+                            except Exception:
+                                continue
+                    break
+
+            # If Co-Pilot Assist mode, wait for user to review and submit manually
+            if not auto_submit:
+                notify("👀 Browser Opened for Review", "Form pre-filled! Please review and submit in Chrome.")
+                logs.append("👀 Screen popped up for you! Form is pre-filled. Please review and click Submit when ready.")
+                page.bring_to_front()
+                start_wait = time.time()
+                while time.time() - start_wait < keep_open_seconds:
+                    try:
+                        if page.is_closed():
+                            logs.append("Window closed by user.")
+                            break
+                        time.sleep(1)
+                    except Exception:
+                        break
+
+            # Ensure DB record is never left hanging as 'In Progress'
+            if not is_submitted:
+                db.save_or_update_application(
+                    job_id=job_data["id"],
+                    job_title=job_data["title"],
+                    company=job_data["company"],
+                    apply_url=target_url,
+                    status="Needs Review",
+                    cover_letter=tailored_letter
+                )
+                notify("📋 Status Updated", "Application recorded as 'Needs Review' in tracker.")
+
+        except Exception as e:
+            logs.append(f"Notice during application: {str(e)[:160]}")
+            if not is_submitted:
+                try:
                     db.save_or_update_application(
                         job_id=job_data["id"],
                         job_title=job_data["title"],
@@ -1859,33 +1957,24 @@ def auto_apply_to_job(
                         status="Needs Review",
                         cover_letter=tailored_letter
                     )
-                    notify("📋 Status Updated", "Application recorded as 'Needs Review' in tracker.")
-
-            except Exception as e:
-                logs.append(f"Notice during application: {str(e)[:160]}")
-                if not is_submitted:
-                    try:
-                        db.save_or_update_application(
-                            job_id=job_data["id"],
-                            job_title=job_data["title"],
-                            company=job_data["company"],
-                            apply_url=target_url,
-                            status="Needs Review",
-                            cover_letter=tailored_letter
-                        )
-                    except Exception:
-                        pass
-            finally:
-                # Safely close open pages without hanging on beforeunload
-                if context:
-                    try:
-                        for pg in list(context.pages):
-                            try:
-                                pg.close(run_before_unload=False)
-                            except Exception:
-                                pass
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
+        finally:
+            try:
+                if "page" in locals() and page and not page.is_closed():
+                    last_active_url = page.url or last_active_url
+            except Exception:
+                pass
+            # Safely close open pages without hanging on beforeunload
+            if context:
+                try:
+                    for pg in list(context.pages):
+                        try:
+                            pg.close(run_before_unload=False)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
 
     except Exception as e:
         logs.append(f"Notice: {str(e)[:120]}")
@@ -1927,10 +2016,17 @@ def auto_apply_to_job(
 
     notify("🏁 Application Cycle Finished", "Submitted" if is_submitted else "Review Needed")
 
+    try:
+        if "page" in locals() and page and not page.is_closed():
+            last_active_url = page.url or last_active_url
+    except Exception:
+        pass
+
     return {
         "success": True,
         "submitted": is_submitted,
         "screenshot": proof_screenshot,
         "logs": logs,
-        "tailored_letter": tailored_letter
+        "tailored_letter": tailored_letter,
+        "last_url": last_active_url
     }

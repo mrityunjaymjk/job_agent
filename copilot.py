@@ -1,5 +1,6 @@
 import json
 import re
+import time
 from typing import Dict, Any, List, Optional
 from datetime import datetime
 
@@ -64,21 +65,27 @@ Sincerely,
     return letter.strip()
 
 AVAILABLE_GEMINI_MODELS = [
-    'gemini-3.5-flash',
-    'gemini-3.6-flash',
     'gemini-flash-lite-latest',
     'gemini-3.5-flash-lite',
-    'gemini-3.8-flash',
+    'gemini-3.5-flash',
+    'gemini-3.6-flash',
 ]
+
+_EXHAUSTED_MODELS: Dict[str, float] = {}
 
 def _call_gemini(client, prompt: str, config: Optional[dict] = None):
     """
     Attempts generation across a resilient multi-model priority cascade.
-    If any model encounters 429 quota exhaustion, 503 unavailable, or 404,
-    it seamlessly cascades to the next available model.
+    Prioritizes ultra-fast, high-quota models (gemini-flash-lite-latest, gemini-3.5-flash-lite).
+    Caches 429 quota-exhausted models for 15 minutes to eliminate wasted retry delays.
     """
+    now = time.time()
     last_err = None
     for m in AVAILABLE_GEMINI_MODELS:
+        # Skip models that recently encountered 429 quota exhaustion
+        if now < _EXHAUSTED_MODELS.get(m, 0):
+            continue
+
         try:
             kwargs = {'model': m, 'contents': prompt}
             if config:
@@ -87,10 +94,18 @@ def _call_gemini(client, prompt: str, config: Optional[dict] = None):
         except Exception as e:
             last_err = e
             err_str = str(e)
-            if any(code in err_str for code in ['429', 'RESOURCE_EXHAUSTED', '503', 'UNAVAILABLE', '404', 'NOT_FOUND']):
+            if any(code in err_str for code in ['429', 'RESOURCE_EXHAUSTED']):
+                # Cache quota exhaustion for 15 minutes to avoid repeating 11s retry delays
+                _EXHAUSTED_MODELS[m] = time.time() + 900
+                continue
+            if any(code in err_str for code in ['404', 'NOT_FOUND']):
+                # Cache not found for 1 hour
+                _EXHAUSTED_MODELS[m] = time.time() + 3600
+                continue
+            if any(code in err_str for code in ['503', 'UNAVAILABLE', '500']):
                 continue
             raise e
-    raise last_err
+    raise (last_err if last_err else RuntimeError("All Gemini models temporarily exhausted"))
 
 def generate_cover_letter(
     resume_data: Dict[str, Any], 
@@ -583,18 +598,26 @@ def estimate_salary_benchmark(
     Computes market compensation benchmarks (P25, Median, P75, P90) based on role seniority,
     tech stack domain, and location context.
     """
+    if not user_prefs and db:
+        user_prefs = {
+            "years_exp": db.get_setting("years_exp", "1+ years"),
+            "expected_salary": db.get_setting("expected_salary", "₹3.2 LPA")
+        }
     if not user_prefs:
         user_prefs = {}
         
-    title = job_data.get('title', '').strip().lower()
-    location = job_data.get('location', '').strip().lower()
-    raw_salary = job_data.get('salary', '').strip()
-    
+    title = str(job_data.get('title') or '').strip().lower()
+    location = str(job_data.get('location') or '').strip().lower()
+    raw_salary = str(job_data.get('salary') or '').strip()
+    job_desc = str(job_data.get('description') or '').strip().lower()
+
+    exp_str = str(user_prefs.get('years_exp') or '').lower()
+    is_junior_exp = any(k in exp_str for k in ['0', '1', 'fresher', 'entry', 'junior', 'recent'])
+    is_senior_exp = any(k in exp_str for k in ['5', '6', '7', '8', '9', '10', 'senior', 'lead', 'staff', 'principal'])
+    is_junior_job = any(k in title or k in job_desc[:1200] for k in ['intern', 'junior', 'entry', 'associate', 'trainee', 'fresher', 'recent graduate', '0-1', '1 year', '1+ year'])
+
     # 1. Base by Seniority
-    if any(k in title for k in ['intern', 'junior', 'entry', 'associate', 'trainee']):
-        p25, p50, p75, p90 = 70000, 85000, 100000, 115000
-        level = "Junior / Entry-Level"
-    elif any(k in title for k in ['director', 'head of', 'vp', 'vice president', 'chief']):
+    if any(k in title for k in ['director', 'head of', 'vp', 'vice president', 'chief']):
         p25, p50, p75, p90 = 185000, 220000, 260000, 310000
         level = "Leadership / Executive"
     elif any(k in title for k in ['principal', 'staff', 'lead', 'architect', 'manager']):
@@ -603,6 +626,9 @@ def estimate_salary_benchmark(
     elif any(k in title for k in ['senior', 'sr.', 'sr ']):
         p25, p50, p75, p90 = 130000, 155000, 180000, 210000
         level = "Senior Engineer"
+    elif is_junior_job or (is_junior_exp and not is_senior_exp and not any(k in title for k in ['senior', 'lead', 'staff', 'principal', 'manager', 'director', 'architect'])):
+        p25, p50, p75, p90 = 55000, 70000, 85000, 105000
+        level = "Junior / Early Career (0-2 Years)"
     else:
         p25, p50, p75, p90 = 105000, 125000, 145000, 170000
         level = "Mid-Level Engineer"
@@ -629,9 +655,11 @@ def estimate_salary_benchmark(
     # 3. Location Adjustment
     loc_factor = 1.0
     loc_label = "Remote (Worldwide / US Market Base)"
-    if any(k in location for k in ['india', 'in', 'delhi', 'bangalore', 'bengaluru', 'mumbai', 'hyderabad']):
+    is_india = any(k in location for k in ['india', 'pune', 'bangalore', 'bengaluru', 'mumbai', 'hyderabad', 'delhi', 'noida', 'gurgaon', 'gurugram', 'chennai', 'kolkata', 'ahmedabad', 'mh', 'ka', 'dl', 'in'])
+    
+    if is_india:
         loc_factor = 0.35
-        loc_label = "India / South Asia Market"
+        loc_label = "India Tech Market (Pune / BLR / Metro Hubs)"
     elif any(k in location for k in ['uk', 'london', 'germany', 'berlin', 'amsterdam', 'europe', 'eu']):
         loc_factor = 0.78
         loc_label = "Europe / UK Tech Market"
@@ -644,12 +672,24 @@ def estimate_salary_benchmark(
     p75 = int(round(p75 * multiplier * loc_factor, -3))
     p90 = int(round(p90 * multiplier * loc_factor, -3))
     
-    if loc_factor == 0.35:
-        p25_str = f"₹{int(p25 * 83 / 100000)} LPA"
-        p50_str = f"₹{int(p50 * 83 / 100000)} LPA"
-        p75_str = f"₹{int(p75 * 83 / 100000)} LPA"
-        p90_str = f"₹{int(p90 * 83 / 100000)} LPA"
-        num_val = f"{int(p50 * 83 / 100000) * 100000}"
+    if is_india:
+        # Calibrated Indian Tech compensation ranges (Lakhs Per Annum)
+        if "Junior" in level:
+            in_p25, in_p50, in_p75, in_p90 = 2.8, 3.6, 5.0, 7.0
+        elif level == "Leadership / Executive":
+            in_p25, in_p50, in_p75, in_p90 = 42.0, 58.0, 75.0, 95.0
+        elif level == "Senior / Staff / Lead":
+            in_p25, in_p50, in_p75, in_p90 = 26.0, 34.0, 44.0, 55.0
+        elif level == "Senior Engineer":
+            in_p25, in_p50, in_p75, in_p90 = 16.0, 22.0, 28.0, 36.0
+        else:
+            in_p25, in_p50, in_p75, in_p90 = 9.0, 13.0, 17.5, 22.0
+
+        p25_str = f"₹{round(in_p25 * multiplier, 1):g} LPA"
+        p50_str = f"₹{round(in_p50 * multiplier, 1):g} LPA"
+        p75_str = f"₹{round(in_p75 * multiplier, 1):g} LPA"
+        p90_str = f"₹{round(in_p90 * multiplier, 1):g} LPA"
+        num_val = str(int(round(in_p50 * multiplier * 100000)))
     else:
         p25_str = f"${p25:,.0f}"
         p50_str = f"${p50:,.0f}"

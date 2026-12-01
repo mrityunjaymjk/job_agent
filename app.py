@@ -1,6 +1,10 @@
 import streamlit as st
 import json
 import os
+import re
+import math
+import hashlib
+from typing import Any, Dict, List, Optional
 import pandas as pd
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +37,8 @@ import auto_applicant
 importlib.reload(auto_applicant)
 import auto_hunter
 importlib.reload(auto_hunter)
+import mock_interview
+importlib.reload(mock_interview)
 
 st.set_page_config(
     page_title="AI Job Application Co-Pilot",
@@ -634,6 +640,73 @@ def format_score_badge(score: float) -> str:
         return f'<span style="background-color: #FEF3C7; color: #92400E; border: 1px solid #FCD34D; padding: 4px 10px; border-radius: 9999px; font-weight: 700; font-size: 0.85rem;">⚡ {score}% Match</span>'
     return f'<span style="background-color: #F3F4F6; color: #4B5563; border: 1px solid #E5E7EB; padding: 4px 10px; border-radius: 9999px; font-weight: 700; font-size: 0.85rem;">📋 {score}% Match</span>'
 
+def clean_job_salary(raw: Any) -> str:
+    """Cleans and sanitizes raw salary strings from scrapers and aggregators."""
+    if not raw or str(raw).lower() in ["none", "nan", "null", "not disclosed", "not specified"]:
+        return ""
+    s = str(raw).strip()
+    if "-$-" in s:
+        parts = s.split("•")
+        clean_parts = []
+        for p in parts:
+            cp = p.replace("-", "").strip()
+            if cp:
+                clean_parts.append(cp)
+        s = " • ".join(clean_parts)
+    s = re.sub(r'(\d+(?:\.\d+)?)L\s*LPA', r'\1 LPA', s, flags=re.I)
+    return s
+
+def render_job_salary_strip(job: dict, user_target_sal: str = ""):
+    """Renders an elegant, high-visibility compensation & salary expectation strip on job cards."""
+    raw_posted = clean_job_salary(job.get("salary", ""))
+    bench = copilot.estimate_salary_benchmark(job)
+    pcts = bench.get("percentiles", {})
+    m_p25 = pcts.get("p25", "")
+    m_p50 = pcts.get("p50_median", "")
+    m_p75 = pcts.get("p75", "")
+    role_level = bench.get("level", "Mid-Level Engineer")
+
+    market_str = f"{m_p25} – {m_p75} (Median: {m_p50})" if m_p50 else "Market Competitive"
+    if not user_target_sal:
+        user_target_sal = db.get_setting("expected_salary", "₹3.2 LPA").strip() or "₹3.2 LPA"
+
+    # Escape $ to &#36; to prevent KaTeX / LaTeX math mode triggering in Streamlit markdown
+    safe_posted = raw_posted.replace("$", "&#36;")
+    safe_market = market_str.replace("$", "&#36;")
+    safe_target = user_target_sal.replace("$", "&#36;")
+
+    pills = []
+    if safe_posted:
+        pills.append(
+            f'<div style="display:inline-flex;align-items:center;gap:5px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.35);padding:3px 9px;border-radius:6px;">'
+            f'<span style="color:#6EE7B7;font-size:0.76rem;font-weight:600;text-transform:uppercase;">💰 Posted Comp:</span>'
+            f'<span style="color:#A7F3D0;font-weight:700;font-size:0.83rem;">{safe_posted}</span>'
+            f'</div>'
+        )
+
+    pills.append(
+        f'<div style="display:inline-flex;align-items:center;gap:5px;background:rgba(56,189,248,0.10);border:1px solid rgba(56,189,248,0.3);padding:3px 9px;border-radius:6px;">'
+        f'<span style="color:#7DD3FC;font-size:0.76rem;font-weight:600;text-transform:uppercase;">🎯 Market Expectation:</span>'
+        f'<span style="color:#E0F2FE;font-weight:700;font-size:0.83rem;">{safe_market}</span>'
+        f'<span style="color:#94A3B8;font-size:0.72rem;">({role_level})</span>'
+        f'</div>'
+    )
+
+    if safe_target:
+        pills.append(
+            f'<div style="display:inline-flex;align-items:center;gap:5px;background:rgba(245,158,11,0.10);border:1px solid rgba(245,158,11,0.3);padding:3px 9px;border-radius:6px;">'
+            f'<span style="color:#FCD34D;font-size:0.76rem;font-weight:600;text-transform:uppercase;">💼 Your Target:</span>'
+            f'<span style="color:#FEF3C7;font-weight:700;font-size:0.83rem;">{safe_target}</span>'
+            f'</div>'
+        )
+
+    strip_html = (
+        f'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:6px 0 8px 0;padding:2px 0;">'
+        + "".join(pills)
+        + '</div>'
+    )
+    st.markdown(strip_html, unsafe_allow_html=True)
+
 def get_local_ip() -> str:
     """Returns local LAN IP address for phone/mobile access."""
     try:
@@ -715,13 +788,134 @@ def matches_place_filter(job: dict, place_query: str) -> bool:
         
     return False
 
+PAGE_SIZE_OPTIONS = [10, 20, 50, 100]
+
+def compute_pagination(total_items: int, page: int, page_size: int, default_page_size: int = 20) -> Dict[str, int]:
+    """Computes clamped pagination bounds and slice indices for a result list."""
+    clean_size = page_size if page_size in PAGE_SIZE_OPTIONS else default_page_size
+    total_pages = max(1, math.ceil(max(0, total_items) / clean_size))
+    current_page = max(1, min(int(page or 1), total_pages))
+    start_idx = (current_page - 1) * clean_size
+    end_idx = min(start_idx + clean_size, total_items)
+    return {
+        "current_page": current_page,
+        "page_size": clean_size,
+        "total_pages": total_pages,
+        "total_items": total_items,
+        "start_idx": start_idx,
+        "end_idx": end_idx,
+    }
+
+def _paginate_set_page(page_state_key: str, target_page: int):
+    """Callback to navigate directly to a target page."""
+    st.session_state[page_state_key] = target_page
+
+def _paginate_on_size_change(page_state_key: str, size_state_key: str, widget_key: str):
+    """Callback to update page size and reset to page 1."""
+    st.session_state[size_state_key] = st.session_state[widget_key]
+    st.session_state[page_state_key] = 1
+
+def _paginate_on_jump_change(page_state_key: str, widget_key: str):
+    """Callback to jump to the page chosen in the page dropdown."""
+    st.session_state[page_state_key] = st.session_state[widget_key]
+
+def render_pagination_bar(state_prefix: str, pos_id: str, meta: Dict[str, int], item_label: str = "jobs"):
+    """Renders a synchronized pagination bar (range summary, page size, First/Prev/Jump/Next/Last)."""
+    page_state_key = f"{state_prefix}_page"
+    size_state_key = f"{state_prefix}_page_size"
+    sz_widget_key = f"{state_prefix}_sz_{pos_id}"
+    jump_widget_key = f"{state_prefix}_jump_{pos_id}"
+
+    current_page = meta["current_page"]
+    curr_page_size = meta["page_size"]
+    total_pages = meta["total_pages"]
+    total_items = meta["total_items"]
+    start_idx = meta["start_idx"]
+    end_idx = meta["end_idx"]
+
+    # Sync widget keys before instantiation so top/bottom bars and buttons never desync.
+    st.session_state[sz_widget_key] = curr_page_size
+    if total_pages > 1:
+        st.session_state[jump_widget_key] = current_page
+
+    with st.container(border=True):
+        col_p1, col_p2, col_p3 = st.columns([2.6, 1.2, 3.4])
+        with col_p1:
+            st.markdown(f"""
+            <div style="padding-top: 6px; font-size: 0.90rem; color: #94A3B8;">
+                Showing {item_label} <strong style="color: #38BDF8;">{start_idx + 1}–{end_idx}</strong> of <strong style="color: #38BDF8;">{total_items}</strong> 
+                &nbsp;•&nbsp; Page <strong style="color: #F8FAFC;">{current_page}</strong> of <strong style="color: #F8FAFC;">{total_pages}</strong>
+            </div>
+            """, unsafe_allow_html=True)
+        with col_p2:
+            st.selectbox(
+                "Page size",
+                options=PAGE_SIZE_OPTIONS,
+                key=sz_widget_key,
+                format_func=lambda x: f"{x} / page",
+                label_visibility="collapsed",
+                on_change=_paginate_on_size_change,
+                args=(page_state_key, size_state_key, sz_widget_key),
+            )
+        with col_p3:
+            b1, b2, b3, b4, b5 = st.columns([1, 1, 1.5, 1, 1])
+            with b1:
+                st.button(
+                    "⏮️ First",
+                    disabled=(current_page <= 1),
+                    key=f"{state_prefix}_btn_first_{pos_id}",
+                    width="stretch",
+                    on_click=_paginate_set_page,
+                    args=(page_state_key, 1),
+                )
+            with b2:
+                st.button(
+                    "◀️ Prev",
+                    disabled=(current_page <= 1),
+                    key=f"{state_prefix}_btn_prev_{pos_id}",
+                    width="stretch",
+                    on_click=_paginate_set_page,
+                    args=(page_state_key, max(1, current_page - 1)),
+                )
+            with b3:
+                if total_pages > 1:
+                    st.selectbox(
+                        "Page Jump",
+                        options=list(range(1, total_pages + 1)),
+                        key=jump_widget_key,
+                        format_func=lambda p: f"Page {p}",
+                        label_visibility="collapsed",
+                        on_change=_paginate_on_jump_change,
+                        args=(page_state_key, jump_widget_key),
+                    )
+                else:
+                    st.markdown('<div style="text-align: center; padding-top: 6px; font-weight: 700; color: #38BDF8;">Page 1/1</div>', unsafe_allow_html=True)
+            with b4:
+                st.button(
+                    "Next ▶️",
+                    disabled=(current_page >= total_pages),
+                    key=f"{state_prefix}_btn_next_{pos_id}",
+                    width="stretch",
+                    on_click=_paginate_set_page,
+                    args=(page_state_key, min(total_pages, current_page + 1)),
+                )
+            with b5:
+                st.button(
+                    "Last ⏭️",
+                    disabled=(current_page >= total_pages),
+                    key=f"{state_prefix}_btn_last_{pos_id}",
+                    width="stretch",
+                    on_click=_paginate_set_page,
+                    args=(page_state_key, total_pages),
+                )
+
 # Initialize Session State
 if "selected_job" not in st.session_state:
     st.session_state.selected_job = None
 if "cached_jobs" not in st.session_state:
     st.session_state.cached_jobs = db.get_all_jobs()
-NAV_OPTIONS = ["📄 Resume Profile", "🔍 Job Discovery", "⏰ Auto-Hunter", "🎯 Match & Co-Pilot", "📊 Application Tracker", "⚙️ Settings"]
-NAV_ICONS = ["📄", "🔍", "⏰", "🎯", "📊", "⚙️"]
+NAV_OPTIONS = ["📄 Resume Profile", "🔍 Job Discovery", "⏰ Auto-Hunter", "🎯 Match & Co-Pilot", "🎙️ Mock Interview", "📊 Application Tracker", "⚙️ Settings"]
+NAV_ICONS = ["📄", "🔍", "⏰", "🎯", "🎙️", "📊", "⚙️"]
 
 if "current_page" not in st.session_state or st.session_state.current_page not in NAV_OPTIONS:
     st.session_state.current_page = "📄 Resume Profile"
@@ -772,7 +966,7 @@ with st.sidebar:
     </div>
     <div style="font-size: 0.68rem; font-weight: 700; text-transform: uppercase; letter-spacing: 1.2px; color: #64748B; margin: 12px 0 8px 4px; display: flex; align-items: center; justify-content: space-between;">
         <span>Workspace</span>
-        <span style="background: rgba(255, 255, 255, 0.06); padding: 1px 7px; border-radius: 4px; font-size: 0.65rem; color: #94A3B8;">6 Modules</span>
+        <span style="background: rgba(255, 255, 255, 0.06); padding: 1px 7px; border-radius: 4px; font-size: 0.65rem; color: #94A3B8;">7 Modules</span>
     </div>
     """, unsafe_allow_html=True)
     
@@ -1015,9 +1209,9 @@ def render_auto_apply_modal(job_data: dict, resume_data: dict, api_key: str = ""
     with header_col1:
         st.markdown(f"### {title} @ **{company}**")
         st.markdown(f"📍 {loc} &nbsp;|&nbsp; 🏷️ **{src}** &nbsp;|&nbsp; 💰 {sal}")
-    with header_col2:
-        if apply_link:
-            st.link_button("🌐 Open Job Portal Directly", apply_link, width="stretch")
+    header_portal_btn = header_col2.empty()
+    if apply_link:
+        header_portal_btn.link_button("🌐 Open Job Portal Directly", apply_link, width="stretch")
 
     st.divider()
 
@@ -1036,20 +1230,64 @@ def render_auto_apply_modal(job_data: dict, resume_data: dict, api_key: str = ""
     def on_progress(step_name: str, detail: str = ""):
         pct = 15
         if "1/5" in step_name or "Materials" in step_name:
-            pct = 20
+            pct = 25 if "Ready" in step_name else 20
         elif "2/5" in step_name or "Resume" in step_name:
-            pct = 40
+            pct = 50 if "Generated" in step_name or "Ready" in step_name else 35
         elif "3/5" in step_name or "Profile" in step_name:
-            pct = 55
+            pct = 60
         elif "4/5" in step_name or "Browser" in step_name:
-            pct = 70
+            pct = 75
         elif "5/5" in step_name or "Form" in step_name:
-            pct = 85
+            pct = 90
         elif "Finished" in step_name or "Status Updated" in step_name:
             pct = 100
 
-        progress_bar_placeholder.progress(pct, text=f"{step_name}: {detail[:40] if detail else ''}")
-        if "Finished" in step_name or "Status Updated" in step_name:
+        # Check if human verification / CAPTCHA challenge or sign-in is active
+        is_verification_active = any(k in step_name for k in ["🚨", "Verification", "Cloudflare", "Challenge", "Sign-In", "CAPTCHA"])
+        challenge_url = None
+        detail_clean = detail
+        if "| URL:" in detail:
+            parts = detail.split("| URL:")
+            detail_clean = parts[0].strip()
+            challenge_url = parts[1].strip()
+
+        progress_bar_placeholder.progress(pct, text=f"{step_name}: {detail_clean[:40] if detail_clean else ''}")
+        
+        if is_verification_active:
+            status.update(label=f"🚨 {step_name} (Action Required!)", state="running", expanded=True)
+            if challenge_url:
+                header_portal_btn.link_button("🚨 Open Verification Page ➔", challenge_url, type="primary", width="stretch")
+            
+            status_banner_placeholder.markdown(f"""
+            <div style="background: rgba(239, 68, 68, 0.22); border: 2px solid #EF4444; border-radius: 14px; padding: 20px; text-align: center; margin-bottom: 14px; box-shadow: 0 0 25px rgba(239, 68, 68, 0.45);">
+                <div style="font-size: 2.2rem; margin-bottom: 4px;">🚨 🎮</div>
+                <div style="font-size: 1.3rem; font-weight: 800; color: #EF4444; text-transform: uppercase; letter-spacing: 0.5px;">
+                    Human Verification Required on Portal!
+                </div>
+                <div style="font-size: 0.96rem; color: #F8FAFC; margin-top: 8px; font-weight: 500;">
+                    {detail_clean}
+                </div>
+                <div style="font-size: 0.90rem; color: #38BDF8; margin-top: 8px; font-weight: 600;">
+                    👉 <strong>Chrome browser has popped up in front of you.</strong> Solve the verification check (or click the button below to navigate to it), and the bot will auto-detect completion and resume instantly!
+                </div>
+                {f'''
+                <div style="margin-top: 14px;">
+                    <a href="{challenge_url}" target="_blank" style="background: linear-gradient(135deg, #EF4444 0%, #B91C1C 100%); color: white; padding: 12px 28px; border-radius: 12px; font-size: 1.05rem; font-weight: 800; text-decoration: none; display: inline-block; box-shadow: 0 4px 18px rgba(239, 68, 68, 0.55); border: 1px solid #FCA5A5;">
+                        🌐 Open Active Verification Page in Browser ➔
+                    </a>
+                </div>
+                <div style="font-size: 0.76rem; color: #94A3B8; margin-top: 8px; font-family: monospace; word-break: break-all;">
+                    {challenge_url}
+                </div>
+                ''' if challenge_url else ''}
+            </div>
+            """, unsafe_allow_html=True)
+        elif "Passed" in step_name or "Resuming" in step_name or "resuming" in detail.lower():
+            if apply_link:
+                header_portal_btn.link_button("🌐 Open Job Portal Directly", apply_link, width="stretch")
+            status.update(label=f"✅ {step_name}", state="running", expanded=True)
+            status_banner_placeholder.info(f"⚡ **Verification Cleared!** Resuming autonomous application...")
+        elif "Finished" in step_name or "Status Updated" in step_name:
             status.update(label=f"✅ {step_name}", state="complete", expanded=False)
             status_banner_placeholder.markdown(f"""
             <div style="background: rgba(245, 158, 11, 0.18); border: 2px solid #F59E0B; border-radius: 12px; padding: 14px; text-align: center; margin-bottom: 12px;">
@@ -1063,13 +1301,15 @@ def render_auto_apply_modal(job_data: dict, resume_data: dict, api_key: str = ""
 
         with status:
             if detail:
-                st.write(f"➡️ **{step_name}**: `{detail}`")
+                st.write(f"➡️ **{step_name}**: `{detail_clean}`")
+                if challenge_url:
+                    st.markdown(f"🔗 **Target Verification URL**: [{challenge_url}]({challenge_url})")
             else:
                 st.write(f"➡️ **{step_name}**")
 
     result = {}
     try:
-        is_headless = db.get_setting("browser_headless", "1") == "1"
+        is_headless = db.get_setting("browser_headless", "0") == "1"
         result = auto_applicant.auto_apply_to_job(
             job_data=job_data,
             resume_data=resume_data,
@@ -1139,10 +1379,11 @@ def render_auto_apply_modal(job_data: dict, resume_data: dict, api_key: str = ""
         """, unsafe_allow_html=True)
 
         # Prominent Action Buttons placed directly below the banner
+        active_portal_url = result.get("last_url") or apply_link
         col_rev1, col_rev2 = st.columns(2)
         with col_rev1:
-            if apply_link:
-                st.link_button("🌐 Open Job Portal to Submit", apply_link, type="primary", width="stretch")
+            if active_portal_url:
+                st.link_button("🌐 Open Job Portal to Submit", active_portal_url, type="primary", width="stretch")
             else:
                 st.info("Portal URL unavailable")
         with col_rev2:
@@ -1167,6 +1408,36 @@ def render_auto_apply_modal(job_data: dict, resume_data: dict, api_key: str = ""
     with st.expander("📋 View Auto-Apply Session Activity Logs", expanded=False):
         for l in result.get("logs", []):
             st.write(f"- {l}")
+
+def _persist_active_resume_files(uploaded_file=None, raw_text: str = ""):
+    """Persists the uploaded resume binary and/or plain text for extension & auto-apply sync."""
+    project_root = Path(__file__).resolve().parent
+    if uploaded_file is not None:
+        ext = Path(uploaded_file.name).suffix.lower()
+        if ext in [".pdf", ".docx"]:
+            target_path = project_root / f"active_resume{ext}"
+            try:
+                uploaded_file.seek(0)
+                with open(target_path, "wb") as out_f:
+                    out_f.write(uploaded_file.read())
+                uploaded_file.seek(0)
+            except Exception:
+                pass
+    if raw_text:
+        try:
+            with open(project_root / "active_resume.txt", "w", encoding="utf-8") as txt_f:
+                txt_f.write(raw_text)
+        except Exception:
+            pass
+
+def _safe_sync_extension():
+    """Synchronizes active DB resume & preferences to extension/profile_data.json."""
+    try:
+        import sync_extension
+        importlib.reload(sync_extension)
+        sync_extension.sync_profile()
+    except Exception:
+        pass
 
 # ================= PAGE 1: RESUME PROFILE =================
 if page == "📄 Resume Profile":
@@ -1203,6 +1474,8 @@ if page == "📄 Resume Profile":
                                 raw_text=parsed["raw_text"],
                                 location=parsed.get("location", "")
                             )
+                            _persist_active_resume_files(raw_text=parsed["raw_text"])
+                            _safe_sync_extension()
                             st.success("Loaded sample profile successfully!")
                             st.rerun()
 
@@ -1220,6 +1493,8 @@ if page == "📄 Resume Profile":
                             raw_text=parsed["raw_text"],
                             location=parsed.get("location", "")
                         )
+                        _persist_active_resume_files(uploaded_file=uploaded_file, raw_text=parsed["raw_text"])
+                        _safe_sync_extension()
                         loc_msg = f" | 📍 {parsed['location']}" if parsed.get("location") else ""
                         st.success(f"Resume saved! Extracted {len(parsed['skills'])} skills{loc_msg}.")
                         st.rerun()
@@ -1253,6 +1528,8 @@ if page == "📄 Resume Profile":
                             raw_text=parsed["raw_text"],
                             location=parsed.get("location", "")
                         )
+                        _persist_active_resume_files(raw_text=parsed["raw_text"])
+                        _safe_sync_extension()
                         loc_msg = f" | 📍 {parsed['location']}" if parsed.get("location") else ""
                         st.success(f"Resume saved! Extracted {len(parsed['skills'])} skills{loc_msg}.")
                         st.rerun()
@@ -1288,6 +1565,7 @@ if page == "📄 Resume Profile":
                 if st.button("Save Profile Changes"):
                     new_skills = [s.strip() for s in skills_edit.split(",") if s.strip()]
                     db.update_resume_profile(active["id"], name_input, email_input, phone_input, new_skills, location_input)
+                    _safe_sync_extension()
                     st.success("Profile updated!")
                     st.rerun()
         else:
@@ -1328,7 +1606,7 @@ if page == "📄 Resume Profile":
     with col_p1:
         years_exp = st.text_input("Years of Experience", value=db.get_setting("years_exp", "4+ years"), key="ans_years_exp")
     with col_p2:
-        expected_salary = st.text_input("Expected Salary / Rate", value=db.get_setting("expected_salary", "$110,000 - $140,000 / yr"), key="ans_expected_salary")
+        expected_salary = st.text_input("Expected Salary / Rate", value=db.get_setting("expected_salary", "₹3.2 LPA"), key="ans_expected_salary")
     with col_p3:
         notice_period = st.selectbox("Notice Period / Availability", NOTICE_OPTIONS, index=notice_idx, key="ans_notice_period")
         
@@ -1355,6 +1633,7 @@ if page == "📄 Resume Profile":
         db.set_setting("github_url", github_url.strip())
         db.set_setting("portfolio_url", portfolio_url.strip())
         db.set_setting("user_location", user_loc.strip())
+        _safe_sync_extension()
         st.success("Application preferences & profile links saved successfully!")
         st.rerun()
 
@@ -1392,25 +1671,66 @@ elif page == "🔍 Job Discovery":
                 mode_param = "On-Site"
 
         ALL_AVAILABLE_SOURCES = ["Naukri", "Indeed", "LinkedIn", "Wellfound", "Jobicy", "RemoteOK", "Remotive", "Arbeitnow", "WeWorkRemotely"]
-        DEFAULT_ACTIVE_SOURCES = ["Naukri", "Indeed", "LinkedIn", "Wellfound", "Jobicy"]
+        DEFAULT_ACTIVE_SOURCES = ["Naukri", "Indeed", "LinkedIn", "Wellfound", "Jobicy", "RemoteOK", "Remotive", "Arbeitnow"]
         sources_selected = st.multiselect(
             "Select Platforms to Query:", 
             ALL_AVAILABLE_SOURCES, 
             default=DEFAULT_ACTIVE_SOURCES
         )
-        if st.button("🚀 Download Fresh Jobs Now", type="primary", width="stretch"):
-            with st.spinner(f"Querying {len(sources_selected)} platforms for '{search_query or 'Tech'}' in {fetch_location}..."):
-                fetched = job_scraper.fetch_all_jobs(
-                    sources=sources_selected,
-                    search_query=search_query,
-                    location=fetch_location,
-                    work_mode=mode_param,
-                    limit_per_source=25
-                )
-                saved_count = db.save_jobs(fetched)
-                st.session_state.cached_jobs = db.get_all_jobs()
-                st.success(f"Fetched and added {len(fetched)} live jobs! ({saved_count} new/updated)")
-                st.rerun()
+
+        # Quick preset role chips tailored to candidate tech stack
+        st.markdown("<div style='font-size: 0.8rem; color: #94A3B8; margin-top: 2px; margin-bottom: 6px;'>💡 <strong>Quick Presets:</strong> Click any skill or role to populate:</div>", unsafe_allow_html=True)
+        q_cols = st.columns(6)
+        presets = ["Java Developer", "Spring Boot", "Java Full Stack", "React Developer", "Full Stack", "Python Developer"]
+        for idx, p_label in enumerate(presets):
+            with q_cols[idx]:
+                if st.button(p_label, key=f"chip_kw_{idx}", use_container_width=True):
+                    st.session_state["fetch_kw_input"] = p_label
+                    st.rerun()
+
+        btn_c1, btn_c2 = st.columns([1.5, 1.5])
+        with btn_c1:
+            if st.button("🚀 Download Jobs (Selected Query)", type="primary", use_container_width=True):
+                raw_kw = search_query.strip() if search_query else "Java Developer"
+                kw_list = [k.strip() for k in raw_kw.split(",") if k.strip()] if "," in raw_kw else [raw_kw]
+                all_new_fetched = []
+                with st.spinner(f"Querying {len(sources_selected)} platforms for {kw_list} in {fetch_location}..."):
+                    for kw in kw_list:
+                        fetched = job_scraper.fetch_all_jobs(
+                            sources=sources_selected,
+                            search_query=kw,
+                            location=fetch_location,
+                            work_mode=mode_param,
+                            limit_per_source=25
+                        )
+                        all_new_fetched.extend(fetched)
+                    saved_count = db.save_jobs(all_new_fetched)
+                    st.session_state.cached_jobs = db.get_all_jobs()
+                    st.session_state["job_search_page"] = 1
+                    st.success(f"Fetched {len(all_new_fetched)} positions! ({saved_count} new/updated)")
+                    st.rerun()
+
+        with btn_c2:
+            if st.button("🎯 Smart Auto-Fetch for My Resume (Pune & Hubs)", use_container_width=True):
+                resume_roles = ["Java Developer", "Spring Boot Developer", "Java Full Stack Developer", "Full Stack Developer", "React Developer"]
+                target_locations = [fetch_location, "Bangalore", "India", "Remote"]
+                all_smart_fetched = []
+                with st.spinner("Executing Smart Auto-Fetch across all resume roles and tech hubs..."):
+                    for r_role in resume_roles:
+                        for r_loc in [fetch_location, "India"]:
+                            fetched = job_scraper.fetch_all_jobs(
+                                sources=sources_selected,
+                                search_query=r_role,
+                                location=r_loc,
+                                work_mode=mode_param,
+                                limit_per_source=20
+                            )
+                            all_smart_fetched.extend(fetched)
+                    saved_count = db.save_jobs(all_smart_fetched)
+                    st.session_state.cached_jobs = db.get_all_jobs()
+                    st.session_state["job_search_page"] = 1
+                    st.success(f"🎯 Smart Fetch Complete: Added {len(all_smart_fetched)} positions matching your active resume! ({saved_count} new/updated)")
+                    st.rerun()
 
     all_jobs = db.get_all_jobs()
     st.session_state.cached_jobs = all_jobs
@@ -1482,7 +1802,7 @@ elif page == "🔍 Job Discovery":
 
         # Platform Multiselect Filter
         platform_options = ["Naukri", "Indeed", "LinkedIn", "Wellfound", "Jobicy", "RemoteOK", "Remotive", "Arbeitnow", "WeWorkRemotely"]
-        existing_sources = sorted(list(set(j.get("source", "").strip() for j in all_jobs if j.get("source", "").strip())))
+        existing_sources = sorted(list(set(str(j.get("source") or "").strip() for j in all_jobs if str(j.get("source") or "").strip())))
         combined_platforms = list(platform_options)
         for s in existing_sources:
             if s and s not in combined_platforms:
@@ -1499,9 +1819,30 @@ elif page == "🔍 Job Discovery":
 
         min_score = st.slider("Filter by Minimum Match Score (%)", min_value=0, max_value=90, value=0, step=5)
 
-        # Compute matches for jobs against active resume
+        # Compute (and session-cache) matches for jobs against active resume so pagination stays instant
+        resume_cache_store = None
+        if active_resume:
+            resume_sig = hashlib.md5(
+                json.dumps(
+                    {
+                        "id": active_resume.get("id"),
+                        "skills": active_resume.get("skills", []),
+                        "raw_text": active_resume.get("raw_text", ""),
+                    },
+                    sort_keys=True,
+                    default=str,
+                ).encode("utf-8")
+            ).hexdigest()
+            match_cache = st.session_state.get("job_match_cache")
+            if not isinstance(match_cache, dict) or match_cache.get("resume_sig") != resume_sig:
+                match_cache = {"resume_sig": resume_sig, "scores": {}}
+                st.session_state["job_match_cache"] = match_cache
+            resume_cache_store = match_cache["scores"]
+
         scored_jobs = []
         hidden_applied_count = 0
+        selected_sources_lower = [s.strip().lower() for s in selected_platforms] if selected_platforms else []
+        q_filter_lower = filter_text.lower().strip() if filter_text else ""
         for j in all_jobs:
             j_id = str(j.get("id", ""))
             j_key = (str(j.get("title", "")).strip().lower(), str(j.get("company", "")).strip().lower())
@@ -1514,8 +1855,7 @@ elif page == "🔍 Job Discovery":
                     continue
 
             # Source / Platform check
-            if selected_platforms:
-                selected_sources_lower = [s.strip().lower() for s in selected_platforms]
+            if selected_sources_lower:
                 job_source_lower = str(j.get("source", "")).strip().lower()
                 if job_source_lower not in selected_sources_lower:
                     continue
@@ -1525,15 +1865,25 @@ elif page == "🔍 Job Discovery":
                 continue
                 
             # Quick text search filter
-            if filter_text:
-                q = filter_text.lower().strip()
+            if q_filter_lower:
                 clean_tags_str = ' '.join(matcher.extract_clean_tags(j.get('tags', [])))
                 combined = f"{j.get('title','')} {j.get('company','')} {clean_tags_str} {j.get('description','')}".lower()
-                if q not in combined:
+                if q_filter_lower not in combined:
                     continue
 
             if active_resume:
-                match_info = matcher.compute_local_match(active_resume, j)
+                job_sig = (
+                    str(j.get("fetched_at", "")),
+                    str(j.get("title", "")),
+                    len(str(j.get("description", ""))),
+                    len(j.get("tags", []) or []),
+                )
+                cached_entry = resume_cache_store.get(j_id)
+                if cached_entry and cached_entry[0] == job_sig:
+                    match_info = cached_entry[1]
+                else:
+                    match_info = matcher.compute_local_match(active_resume, j)
+                    resume_cache_store[j_id] = (job_sig, match_info)
                 score = match_info["score"]
                 matched_skills = match_info["matched_skills"]
                 missing_skills = match_info["missing_skills"]
@@ -1564,67 +1914,89 @@ elif page == "🔍 Job Discovery":
 
         if not scored_jobs:
             st.warning(f"⚠️ No jobs found matching your filters. Try clearing the search box or lowering the Minimum Score slider!")
+        else:
+            # Detect filter changes to automatically reset pagination to page 1
+            curr_filter_sig = f"{filter_text.strip()}|{place_filter.strip()}|{sort_by}|{hide_applied}|{','.join(sorted(selected_platforms))}|{min_score}"
+            if st.session_state.get("job_search_prev_filters") != curr_filter_sig:
+                st.session_state["job_search_page"] = 1
+                st.session_state["job_search_prev_filters"] = curr_filter_sig
 
-        for job in scored_jobs[:45]:
-            score = job.get("match_score", 50)
-            
-            with st.container(border=True):
-                c_top1, c_top2 = st.columns([3.3, 1.2])
-                with c_top1:
-                    st.markdown(f"#### {job['title']}")
-                    src_badge = format_source_badge(job.get('source', 'Remote'))
-                    tracker_badge = ' &nbsp;•&nbsp; <span style="background-color: #FEF3C7; color: #92400E; border: 1px solid #FCD34D; padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; font-weight: 700;">📌 In Tracker</span>' if job.get('is_in_tracker') else ""
-                    st.markdown(f"🏢 **{job['company']}** &nbsp;•&nbsp; 📍 {job.get('location', 'Remote')} &nbsp;•&nbsp; {src_badge}{tracker_badge}", unsafe_allow_html=True)
-                    if job.get('salary'):
-                        st.markdown(f"💰 **Comp:** `{job['salary']}`")
-                with c_top2:
-                    score_badge_html = format_score_badge(score)
-                    st.markdown(f'<div style="text-align: right;">{score_badge_html}</div>', unsafe_allow_html=True)
-                    if job.get('published_date'):
-                        st.caption(f"📅 {job['published_date'][:16]}")
+            meta = compute_pagination(
+                total_items=len(scored_jobs),
+                page=st.session_state.get("job_search_page", 1),
+                page_size=st.session_state.get("job_search_page_size", 20),
+            )
+            st.session_state["job_search_page"] = meta["current_page"]
+            st.session_state["job_search_page_size"] = meta["page_size"]
+            page_jobs = scored_jobs[meta["start_idx"]:meta["end_idx"]]
+
+            render_pagination_bar("job_search", "top", meta, item_label="jobs")
+
+            user_target_sal = db.get_setting("expected_salary", "₹3.2 LPA").strip() or "₹3.2 LPA"
+            for job in page_jobs:
+                score = job.get("match_score", 50)
                 
-                # Tags & Matched Skills
-                matched_kws = job.get('matched_skills', [])
-                clean_job_tags = matcher.extract_clean_tags(job.get('tags', []))
-                if matched_kws:
-                    chips = " ".join([f'<span class="skill-chip">✓ {s}</span>' for s in matched_kws[:7]])
-                    st.markdown(f"**Matched Skills:** {chips}", unsafe_allow_html=True)
-                elif clean_job_tags:
-                    chips = " ".join([f'<span class="skill-chip">{t}</span>' for t in clean_job_tags[:6]])
-                    st.markdown(f"**Tags:** {chips}", unsafe_allow_html=True)
+                with st.container(border=True):
+                    c_top1, c_top2 = st.columns([3.3, 1.2])
+                    with c_top1:
+                        st.markdown(f"#### {job['title']}")
+                        src_badge = format_source_badge(job.get('source', 'Remote'))
+                        tracker_badge = ' &nbsp;•&nbsp; <span style="background-color: #FEF3C7; color: #92400E; border: 1px solid #FCD34D; padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; font-weight: 700;">📌 In Tracker</span>' if job.get('is_in_tracker') else ""
+                        st.markdown(f"🏢 **{job['company']}** &nbsp;•&nbsp; 📍 {job.get('location', 'Remote')} &nbsp;•&nbsp; {src_badge}{tracker_badge}", unsafe_allow_html=True)
+                    with c_top2:
+                        score_badge_html = format_score_badge(score)
+                        st.markdown(f'<div style="text-align: right;">{score_badge_html}</div>', unsafe_allow_html=True)
+                        if job.get('published_date'):
+                            st.caption(f"📅 {job['published_date'][:16]}")
+
+                    # Compensation & Salary Expectation Strip
+                    render_job_salary_strip(job, user_target_sal)
                     
-                # Short Description Preview
-                desc_preview = job.get('description', '')[:200]
-                if desc_preview:
-                    st.caption(f"{desc_preview}...")
-                    
-                # Action Buttons
-                btn_col1, btn_col2, btn_col3, btn_col4 = st.columns([1.3, 1.1, 0.8, 1])
-                with btn_col1:
-                    if st.button(f"🚀 Auto-Apply", key=f"auto_{job['id']}", type="primary", width="stretch", help="Autonomous engine: auto-fills all steps and submits this application!"):
-                        gemini_key = get_gemini_api_key()
-                        render_auto_apply_modal(job, active_resume, gemini_key, auto_submit=True)
-                with btn_col2:
-                    if st.button(f"🎯 Co-Pilot", key=f"copilot_{job['id']}", width="stretch", help="Review match breakdown and tailor cover letters"):
-                        st.session_state.selected_job = job
-                        st.session_state.nav_redirect = "🎯 Match & Co-Pilot"
-                        st.rerun()
-                with btn_col3:
-                    if st.button(f"💾 Save", key=f"save_{job['id']}", width="stretch"):
-                        db.save_or_update_application(
-                            job_id=job['id'],
-                            job_title=job['title'],
-                            company=job['company'],
-                            apply_url=job.get('apply_url', job.get('url', '')),
-                            match_score=score,
-                            status='Saved'
-                        )
-                        st.toast(f"Saved {job['title']} to your Application Tracker!")
-                        st.rerun()
-                with btn_col4:
-                    apply_link = job.get('apply_url') or job.get('url')
-                    if apply_link:
-                        st.link_button("🔗 Job Link", apply_link, width="stretch")
+                    # Tags & Matched Skills
+                    matched_kws = job.get('matched_skills', [])
+                    clean_job_tags = matcher.extract_clean_tags(job.get('tags', []))
+                    if matched_kws:
+                        chips = " ".join([f'<span class="skill-chip">✓ {s}</span>' for s in matched_kws[:7]])
+                        st.markdown(f"**Matched Skills:** {chips}", unsafe_allow_html=True)
+                    elif clean_job_tags:
+                        chips = " ".join([f'<span class="skill-chip">{t}</span>' for t in clean_job_tags[:6]])
+                        st.markdown(f"**Tags:** {chips}", unsafe_allow_html=True)
+                        
+                    # Short Description Preview
+                    desc_preview = job.get('description', '')[:200]
+                    if desc_preview:
+                        st.caption(f"{desc_preview}...")
+                        
+                    # Action Buttons
+                    btn_col1, btn_col2, btn_col3, btn_col4 = st.columns([1.3, 1.1, 0.8, 1])
+                    with btn_col1:
+                        if st.button(f"🚀 Auto-Apply", key=f"auto_{job['id']}", type="primary", width="stretch", help="Autonomous engine: auto-fills all steps and submits this application!"):
+                            gemini_key = get_gemini_api_key()
+                            render_auto_apply_modal(job, active_resume, gemini_key, auto_submit=True)
+                    with btn_col2:
+                        if st.button(f"🎯 Co-Pilot", key=f"copilot_{job['id']}", width="stretch", help="Review match breakdown and tailor cover letters"):
+                            st.session_state.selected_job = job
+                            st.session_state.nav_redirect = "🎯 Match & Co-Pilot"
+                            st.rerun()
+                    with btn_col3:
+                        if st.button(f"💾 Save", key=f"save_{job['id']}", width="stretch"):
+                            db.save_or_update_application(
+                                job_id=job['id'],
+                                job_title=job['title'],
+                                company=job['company'],
+                                apply_url=job.get('apply_url', job.get('url', '')),
+                                match_score=score,
+                                status='Saved'
+                            )
+                            st.toast(f"Saved {job['title']} to your Application Tracker!")
+                            st.rerun()
+                    with btn_col4:
+                        apply_link = job.get('apply_url') or job.get('url')
+                        if apply_link:
+                            st.link_button("🔗 Job Link", apply_link, width="stretch")
+
+            if meta["total_pages"] > 1 or meta["total_items"] > 10:
+                render_pagination_bar("job_search", "bottom", meta, item_label="jobs")
 
 # ================= PAGE: AUTO-HUNTER & MORNING DIGEST =================
 elif page == "⏰ Auto-Hunter":
@@ -1774,6 +2146,22 @@ elif page == "⏰ Auto-Hunter":
                             <div style="font-size: 1.4rem; font-weight: 900; color: {score_color}; line-height: 1.1;">{score:.1f}%</div>
                         </div>
                         """, unsafe_allow_html=True)
+
+                    # Retrieve full job from database to populate posted salary & description
+                    orig_job = db.get_job_by_id(q.get("job_id")) or {}
+                    q_salary = q.get("salary") or orig_job.get("salary") or ""
+                    q_desc = q.get("description") or orig_job.get("description") or ""
+
+                    # Salary Expectation Strip
+                    q_job_dict = {
+                        "title": q.get("job_title"),
+                        "company": q.get("company"),
+                        "location": q.get("location"),
+                        "salary": q_salary,
+                        "description": q_desc
+                    }
+                    user_target_sal = db.get_setting("expected_salary", "₹3.2 LPA").strip()
+                    render_job_salary_strip(q_job_dict, user_target_sal)
                     
                     # Skills breakdown
                     m_skills = q.get("matched_skills", [])
@@ -2177,14 +2565,14 @@ elif page == "🎯 Match & Co-Pilot":
                 st.caption("💼 Years of Experience")
                 st.code(db.get_setting("years_exp", "4+ years"), language=None)
                 st.caption("💰 Desired Compensation")
-                st.code(db.get_setting("expected_salary", "$130,000 / yr (Flexible)"), language=None)
+                st.code(db.get_setting("expected_salary", "₹3.2 LPA"), language=None)
                 st.caption("🛂 Work Authorization")
                 st.code(db.get_setting("work_auth", "Authorized to work without sponsorship"), language=None)
                 st.caption("🏷️ Top Skills")
                 st.code(", ".join(active_resume.get('skills', [])[:6]), language=None)
 
         # Co-Pilot Tools Tabs
-        tool_tab0, tool_tab1, tool_tab2, tool_tab3, tool_tab4, tool_tab5, tool_tab6, tool_tab7 = st.tabs([
+        tool_tab0, tool_tab1, tool_tab2, tool_tab3, tool_tab4, tool_tab5, tool_tab6, tool_tab7, tool_tab8 = st.tabs([
             "📄 Tailored ATS Resume (1-Page)",
             "📧 Cold Mail HRs & Recruiters",
             "✍️ Tailored Cover Letter", 
@@ -2192,6 +2580,7 @@ elif page == "🎯 Match & Co-Pilot":
             "💬 LinkedIn Direct Messages",
             "📋 Quick-Fill Form Answers",
             "🎯 Interview Prep Cheat Sheet",
+            "🎙️ Voice AI Mock Test",
             "💰 Salary Intelligence Advisor"
         ])
 
@@ -2464,8 +2853,8 @@ elif page == "🎯 Match & Co-Pilot":
             st.write("Copy-paste ready answers for typical company application portals (Workday, Greenhouse, Lever):")
             links_ans = db.get_candidate_links(active_resume)
             user_prefs = {
-                "years_exp": db.get_setting("years_exp", "4+ years"),
-                "expected_salary": db.get_setting("expected_salary", "$120,000 / yr"),
+                "years_exp": db.get_setting("years_exp", "1+ years"),
+                "expected_salary": db.get_setting("expected_salary", "₹3.2 LPA"),
                 "work_auth": db.get_setting("work_auth", "Authorized to work without sponsorship"),
                 "notice_period": db.get_setting("notice_period", "Immediate (2 weeks)"),
                 "linkedin_url": links_ans.get("linkedin", ""),
@@ -2519,13 +2908,16 @@ elif page == "🎯 Match & Co-Pilot":
                 st.code(r_q, language=None)
 
         with tool_tab7:
+            mock_interview.render_voice_mock_interview_studio(target_job=target_job, session_key=f"copilot_mock_{target_job['id']}")
+
+        with tool_tab8:
             st.markdown("#### 💰 Salary Intelligence & Compensation Advisor")
             st.caption(f"Real-time compensation benchmark and application negotiation guidance for **{target_job['title']}** at **{target_job['company']}**.")
             
             links_sal = db.get_candidate_links(active_resume)
             user_prefs_dict = {
-                "years_exp": db.get_setting("years_exp", "4+ years"),
-                "expected_salary": db.get_setting("expected_salary", "$120,000 / yr"),
+                "years_exp": db.get_setting("years_exp", "1+ years"),
+                "expected_salary": db.get_setting("expected_salary", "₹3.2 LPA"),
                 "work_auth": db.get_setting("work_auth", "Authorized to work without sponsorship"),
                 "notice_period": db.get_setting("notice_period", "Immediate (2 weeks)"),
                 "linkedin_url": links_sal.get("linkedin", ""),
@@ -2586,6 +2978,12 @@ elif page == "🎯 Match & Co-Pilot":
                     applied_date=applied_date_val
                 )
                 st.success(f"Status updated to '{new_status}'!")
+
+# ================= PAGE: VOICE AI MOCK INTERVIEW =================
+elif page == "🎙️ Mock Interview":
+    st.markdown('<div class="main-header">🎙️ Voice AI Mock Interview Studio</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sub-header">Interactive voice-driven interview practice with an autonomous technical hiring manager. Speaks questions aloud, analyzes your spoken responses, and delivers instant scoring.</div>', unsafe_allow_html=True)
+    mock_interview.render_voice_mock_interview_studio(target_job=st.session_state.get("selected_job"), session_key="standalone_mock_studio")
 
 # ================= PAGE 4: APPLICATION TRACKER =================
 elif page == "📊 Application Tracker":
@@ -2705,7 +3103,7 @@ elif page == "⚙️ Settings":
             
         with c_set2:
             cfg_exp = st.text_input("Years of Experience", value=db.get_setting("years_exp", "4+ years"), key="cfg_exp")
-            cfg_sal = st.text_input("Expected Salary / Rate", value=db.get_setting("expected_salary", "$130,000 / yr (Flexible)"), key="cfg_sal")
+            cfg_sal = st.text_input("Expected Salary / Rate", value=db.get_setting("expected_salary", "₹3.2 LPA"), key="cfg_sal")
             cfg_auth = st.text_input("Work Authorization", value=db.get_setting("work_auth", "Authorized to work without sponsorship"), key="cfg_auth")
             notice_set_opts = ["Immediate (2 weeks)", "Immediate (Available Now)", "1 Month (30 days)", "2 Months (60 days)", "3 Months (90 days)", "Serving Notice Period", "Casual / Exploring"]
             curr_set_not = db.get_setting("notice_period", "Immediate (2 weeks)")
@@ -2722,6 +3120,7 @@ elif page == "⚙️ Settings":
             db.set_setting("expected_salary", cfg_sal.strip())
             db.set_setting("work_auth", cfg_auth.strip())
             db.set_setting("notice_period", cfg_not.strip())
+            _safe_sync_extension()
             st.success("Candidate application defaults saved successfully!")
             st.rerun()
 
@@ -2729,7 +3128,7 @@ elif page == "⚙️ Settings":
         st.subheader("🍪 Browser Sessions & Automation Mode")
         st.write("Configure how the autonomous application engine runs on your computer:")
         
-        curr_headless = db.get_setting("browser_headless", "1") == "1"
+        curr_headless = db.get_setting("browser_headless", "0") == "1"
         new_headless = st.toggle(
             "🤖 Silent Background Mode (No Desktop Popup Windows)",
             value=curr_headless,

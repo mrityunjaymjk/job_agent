@@ -14,6 +14,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   const downloadResumeBtn = document.getElementById("downloadResumeBtn");
   const copyResumeTextBtn = document.getElementById("copyResumeTextBtn");
   const resumeFileInput = document.getElementById("resumeFileInput");
+  const parseResumeTextBtn = document.getElementById("parseResumeTextBtn");
+  const ResumeParser = window.JobAgentResumeParser || null;
 
   // JD Tailor elements
   const detectedJobTitleEl = document.getElementById("detectedJobTitle");
@@ -137,6 +139,19 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
+  function enrichMissingFieldsFromText(profile) {
+    if (!profile || !ResumeParser) return profile;
+    const hasStructured = Boolean(
+      profile.current_company || profile.current_title || profile.degree || profile.school
+    );
+    const seedText = profile.resume_raw_text || profile.experience || "";
+    if (!hasStructured && seedText.trim()) {
+      const parsed = ResumeParser.parseResumeText(seedText);
+      return ResumeParser.mergeResumeIntoProfile(profile, parsed);
+    }
+    return profile;
+  }
+
   // Load Profile from chrome.storage or fallback to bundled profile_data.json / example
   async function loadProfile() {
     return new Promise((resolve) => {
@@ -150,6 +165,7 @@ document.addEventListener("DOMContentLoaded", async () => {
             }
             if (resp && resp.ok) {
               profile = await resp.json();
+              profile = enrichMissingFieldsFromText(profile);
               chrome.storage.local.set({ jobAgentProfile: profile });
             } else {
               profile = {};
@@ -158,6 +174,8 @@ document.addEventListener("DOMContentLoaded", async () => {
             console.warn("Could not load profile defaults", e);
             profile = {};
           }
+        } else {
+          profile = enrichMissingFieldsFromText(profile);
         }
         currentProfile = profile || {};
         populateUI(currentProfile);
@@ -175,7 +193,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("email").value = p.email || "";
     document.getElementById("phone").value = p.phone || "";
     document.getElementById("location").value = p.location || p.city || "";
-    document.getElementById("country").value = p.country || "India";
+    document.getElementById("country").value = p.country || "";
     document.getElementById("linkedin").value = p.linkedin || "";
     document.getElementById("github").value = p.github || "";
     document.getElementById("portfolio").value = p.portfolio || "";
@@ -284,28 +302,126 @@ document.addEventListener("DOMContentLoaded", async () => {
     };
   }
 
-  // Handle Resume File Upload directly from popup
+  function parseResumeWithGeminiFallback(mimeType, base64Data, apiKey, model) {
+    return new Promise((resolve) => {
+      if (!apiKey || !base64Data) return resolve(null);
+      chrome.runtime.sendMessage(
+        {
+          action: "PARSE_RESUME_WITH_GEMINI",
+          apiKey,
+          model: model || "gemini-1.5-flash",
+          mimeType,
+          base64Data
+        },
+        (resp) => {
+          if (chrome.runtime.lastError || !resp || !resp.success || !resp.parsed) {
+            return resolve(null);
+          }
+          resolve(resp.parsed);
+        }
+      );
+    });
+  }
+
+  // Handle Resume File Upload directly from popup & auto-fill details below
   if (resumeFileInput) {
     resumeFileInput.addEventListener("change", (e) => {
       const file = e.target.files[0];
       if (!file) return;
 
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const dataUrl = event.target.result;
-        const b64 = dataUrl.split(",")[1];
+      feedbackEl.textContent = `⏳ Parsing "${file.name}" and auto-filling details...`;
+      feedbackEl.style.color = "#818cf8";
 
-        currentProfile.resume_filename = file.name;
-        currentProfile.resume_mime = file.type || "application/pdf";
-        currentProfile.resume_base64 = b64;
+      const reader = new FileReader();
+      reader.onload = async (event) => {
+        const dataUrl = event.target.result;
+        const b64 = dataUrl.split(",")[1] || "";
+        const fileMime = file.type || (file.name.toLowerCase().endsWith(".docx")
+          ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          : (file.name.toLowerCase().endsWith(".txt") ? "text/plain" : "application/pdf"));
+
+        currentProfile = collectUI();
+        let parsed = null;
+        let extractedText = "";
+
+        try {
+          if (ResumeParser) {
+            extractedText = await ResumeParser.extractTextFromResumeFile(file, b64);
+            if (extractedText && extractedText.trim().length >= 30) {
+              parsed = ResumeParser.parseResumeText(extractedText);
+            }
+          }
+        } catch (err) {
+          console.warn("[JobAgent] Client-side resume text extraction error:", err);
+        }
+
+        // Optional Gemini multimodal fallback for scanned/compressed PDFs
+        if ((!parsed || (!parsed.current_company && !parsed.degree && extractedText.length < 80)) && currentProfile.gemini_api_key) {
+          const aiParsed = await parseResumeWithGeminiFallback(
+            fileMime,
+            b64,
+            currentProfile.gemini_api_key,
+            currentProfile.gemini_model
+          );
+          if (aiParsed) {
+            const fullName = (aiParsed.name || "").trim();
+            const parts = fullName ? fullName.split(/\s+/) : [];
+            const loc = (aiParsed.location || "").trim();
+            parsed = {
+              ...(parsed || {}),
+              ...aiParsed,
+              first_name: parts[0] || (parsed?.first_name || ""),
+              last_name: parts.length > 1 ? parts.slice(1).join(" ") : (parsed?.last_name || ""),
+              city: loc ? loc.split(",")[0].trim() : (parsed?.city || ""),
+              skills: Array.isArray(aiParsed.skills) && aiParsed.skills.length ? aiParsed.skills : (parsed?.skills || []),
+              resume_raw_text: aiParsed.resume_raw_text || extractedText || ""
+            };
+          }
+        }
+
+        const fileMeta = { filename: file.name, mime: fileMime, base64: b64 };
+        if (ResumeParser) {
+          currentProfile = ResumeParser.mergeResumeIntoProfile(currentProfile, parsed, fileMeta);
+        } else {
+          currentProfile.resume_filename = file.name;
+          currentProfile.resume_mime = fileMime;
+          currentProfile.resume_base64 = b64;
+        }
 
         chrome.storage.local.set({ jobAgentProfile: currentProfile }, () => {
           populateUI(currentProfile);
-          feedbackEl.textContent = `📄 Loaded "${file.name}" for auto-upload!`;
-          feedbackEl.style.color = "#34d399";
+          if (parsed && (parsed.current_company || parsed.degree || parsed.name || parsed.email)) {
+            feedbackEl.textContent = `✅ Parsed "${file.name}" & auto-filled details!`;
+            feedbackEl.style.color = "#34d399";
+          } else {
+            feedbackEl.textContent = `📄 Loaded "${file.name}" (paste plain text below or add Gemini key if PDF is image-scanned).`;
+            feedbackEl.style.color = "#fbbf24";
+          }
         });
       };
       reader.readAsDataURL(file);
+    });
+  }
+
+  // Re-extract details directly from Plain-Text Resume & Bio textarea
+  if (parseResumeTextBtn) {
+    parseResumeTextBtn.addEventListener("click", () => {
+      const rawText = document.getElementById("resumeRawText")?.value.trim() || "";
+      if (!rawText) {
+        feedbackEl.textContent = "⚠️ Paste resume text in Plain-Text Resume & Bio first.";
+        feedbackEl.style.color = "#f59e0b";
+        return;
+      }
+      if (!ResumeParser) return;
+
+      currentProfile = collectUI();
+      const parsed = ResumeParser.parseResumeText(rawText);
+      currentProfile = ResumeParser.mergeResumeIntoProfile(currentProfile, parsed);
+      chrome.storage.local.set({ jobAgentProfile: currentProfile }, () => {
+        populateUI(currentProfile);
+        feedbackEl.textContent = "✨ Auto-filled Experience, Education & Personal details from resume text!";
+        feedbackEl.style.color = "#34d399";
+      });
     });
   }
 
@@ -407,7 +523,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         resp = await fetch(chrome.runtime.getURL("profile_data.example.json")).catch(() => null);
       }
       if (resp && resp.ok) {
-        const profile = await resp.json();
+        const profile = enrichMissingFieldsFromText(await resp.json());
         currentProfile = profile;
         chrome.storage.local.set({ jobAgentProfile: currentProfile }, () => {
           populateUI(currentProfile);

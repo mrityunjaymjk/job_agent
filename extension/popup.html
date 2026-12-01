@@ -198,7 +198,10 @@
       </div>
 
       <div class="form-group">
-        <label>Plain-Text Resume & Bio</label>
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+          <label style="margin-bottom: 0;">Plain-Text Resume & Bio</label>
+          <button type="button" id="parseResumeTextBtn" class="btn-micro" title="Auto-fill Personal, Experience & Education fields from resume text">✨ Auto-Fill Details</button>
+        </div>
         <textarea id="resumeRawText" rows="4" placeholder="Full resume plain text for text box applications..."></textarea>
       </div>
     </div>
@@ -302,6 +305,7 @@
     </footer>
   </div>
 
+  <script src="resume_parser.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

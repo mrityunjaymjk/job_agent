@@ -13,7 +13,7 @@ import auto_applicant
 logger = logging.getLogger("auto_hunter")
 
 DEFAULT_SOURCES = ["Naukri", "Indeed", "LinkedIn", "Wellfound", "Jobicy", "RemoteOK", "Remotive", "Arbeitnow"]
-DEFAULT_MIN_SCORE = 80.0
+DEFAULT_MIN_SCORE = 65.0
 DEFAULT_SCHEDULE_TIME = "09:00"
 
 def get_hunter_settings() -> Dict[str, Any]:
@@ -129,16 +129,23 @@ def run_auto_hunt(
     loc = location.strip() or settings.get("location", "").strip() or "Pune, India"
     active_sources = sources or settings.get("sources") or DEFAULT_SOURCES
 
-    log(f"🔍 Starting Auto-Hunt for '{query}' in '{loc}' across {len(active_sources)} platforms...")
+    # If query contains multiple comma-separated keywords, handle them individually for comprehensive coverage
+    queries_to_run = [q.strip() for q in query.split(",") if q.strip()] if "," in query else [query]
 
-    # Step 1: Scrape platforms
-    fetched_jobs = job_scraper.fetch_all_jobs(
-        sources=active_sources,
-        search_query=query,
-        location=loc,
-        work_mode=work_mode,
-        limit_per_source=limit_per_source
-    )
+    log(f"🔍 Starting Auto-Hunt for {queries_to_run} in '{loc}' across {len(active_sources)} platforms...")
+
+    # Step 1: Scrape platforms across all target keywords
+    fetched_jobs = []
+    for q_term in queries_to_run:
+        log(f"📡 Querying platforms for '{q_term}'...")
+        chunk = job_scraper.fetch_all_jobs(
+            sources=active_sources,
+            search_query=q_term,
+            location=loc,
+            work_mode=work_mode,
+            limit_per_source=limit_per_source
+        )
+        fetched_jobs.extend(chunk)
     
     total_scanned = len(fetched_jobs)
     log(f"📥 Scraped {total_scanned} candidate positions. Storing in local database...")

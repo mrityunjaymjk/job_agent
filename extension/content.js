@@ -799,13 +799,15 @@ Return ONLY a valid JSON object (no markdown formatting, no backticks) with this
     addSectionHeader("PROFESSIONAL EXPERIENCE");
 
     // Current Role
-    const company = profile.current_company || "Digitalllydrunk Pvt Ltd";
-    const roleTitle = profile.current_title || "Backend Developer";
-    const dates = `${profile.experience_start || "Nov 2025"} - ${profile.experience_end || "Present"}`;
+    const company = profile.current_company || "";
+    const roleTitle = profile.current_title || tailored.title || "";
+    const dates = [profile.experience_start, profile.experience_end].filter(Boolean).join(" - ");
 
-    addText(`${roleTitle} | ${company}`, "F2", 9, leftMargin, y);
-    addRightText(dates, "F1", 8.5, y);
-    y -= 12;
+    if (roleTitle || company) {
+      addText([roleTitle, company].filter(Boolean).join(" | "), "F2", 9, leftMargin, y);
+      if (dates) addRightText(dates, "F1", 8.5, y);
+      y -= 12;
+    }
 
     const bulletTextWidth = contentWidth - 14;
     for (const bullet of tailored.tailored_bullets) {
@@ -819,37 +821,33 @@ Return ONLY a valid JSON object (no markdown formatting, no backticks) with this
     }
     y -= 3;
 
-    // Secondary Role / Internship
-    addText("Software Developer (Intern) | Tubhyam IT Solution", "F2", 9, leftMargin, y);
-    addRightText("Aug 2025 - Nov 2025", "F1", 8.5, y);
-    y -= 12;
-
-    const internBullets = [
-      "Developed Java Spring Boot REST APIs for payment workflows handling 1,000+ transactions monthly.",
-      "Integrated Stripe Payment Gateway for secure payment classification and asynchronous webhooks."
-    ];
-    for (const b of internBullets) {
-      const bLines = wrapText(b, bulletTextWidth, 8.5);
-      drawBullet(leftMargin + 5, y + 2.8, 1.35);
-      for (const line of bLines) {
-        addText(line, "F1", 8.5, leftMargin + 14, y);
-        y -= 11.5;
-      }
-      y -= 3;
+    // Secondary Role (only if present in active profile)
+    if (profile.previous_company || profile.previous_title) {
+      addText([profile.previous_title, profile.previous_company].filter(Boolean).join(" | "), "F2", 9, leftMargin, y);
+      const prevDates = [profile.previous_exp_start, profile.previous_exp_end].filter(Boolean).join(" - ");
+      if (prevDates) addRightText(prevDates, "F1", 8.5, y);
+      y -= 12;
     }
     y -= 2;
 
     // 6. Education & Certifications
-    addSectionHeader("EDUCATION & CERTIFICATIONS");
-    addText(profile.degree || "Post Graduate Diploma in Advanced Computing (PG-DAC)", "F2", 8.5, leftMargin, y);
-    addRightText("2025", "F1", 8.5, y);
-    y -= 11;
-    addText(profile.school || "Sunbeam Institute of Information Technology", "F1", 8.5, leftMargin, y);
-    y -= 12;
-    addText("B.Tech in Mechanical Engineering | MIT Academy of Engineering", "F1", 8.5, leftMargin, y);
-    addRightText("2020", "F1", 8.5, y);
-    y -= 12;
-    addText("Certifications: HackerRank 3-Star MySQL | 3-Star Problem Solving (Java / JavaScript)", "F1", 8.5, leftMargin, y);
+    if (profile.degree || profile.school || profile.education) {
+      addSectionHeader("EDUCATION & CERTIFICATIONS");
+      if (profile.degree) {
+        addText(profile.degree, "F2", 8.5, leftMargin, y);
+        if (profile.grad_year) addRightText(profile.grad_year, "F1", 8.5, y);
+        y -= 11;
+      }
+      if (profile.school) {
+        addText(profile.school, "F1", 8.5, leftMargin, y);
+        y -= 12;
+      }
+      if (profile.undergrad_degree || profile.undergrad_school) {
+        addText([profile.undergrad_degree, profile.undergrad_school].filter(Boolean).join(" | "), "F1", 8.5, leftMargin, y);
+        if (profile.undergrad_grad_year) addRightText(profile.undergrad_grad_year, "F1", 8.5, y);
+        y -= 12;
+      }
+    }
 
     // Compile into PDF 1.4 Binary
     const streamContent = streamParts.join("\n");
@@ -1427,14 +1425,14 @@ Return ONLY a valid JSON object (no markdown formatting, no backticks) with this
           ((section === "previous_experience" && (sig.includes("company") || sig.includes("employer") || sig.includes("organization"))) ||
            sig.includes("previous company") || sig.includes("past company"))
         ) {
-          if (setNativeValue(el, profile.previous_company || "Tubhyam IT Solution")) filledCount++;
+          if (profile.previous_company && setNativeValue(el, profile.previous_company)) filledCount++;
         }
         // Current Company Name
         else if (
           !isTextarea &&
           (sig.includes("current company") || (section === "current_experience" && (sig.includes("company") || sig.includes("employer"))))
         ) {
-          if (setNativeValue(el, profile.current_company || "Digitalllydrunk Pvt Ltd")) filledCount++;
+          if (profile.current_company && setNativeValue(el, profile.current_company)) filledCount++;
         }
         // Previous Designation / Role
         else if (
@@ -1442,7 +1440,7 @@ Return ONLY a valid JSON object (no markdown formatting, no backticks) with this
           ((section === "previous_experience" && (sig.includes("designation") || sig.includes("title") || sig.includes("role"))) ||
            sig.includes("previous designation") || sig.includes("past designation"))
         ) {
-          if (setNativeValue(el, profile.previous_title || "Software Developer (Intern)")) filledCount++;
+          if (profile.previous_title && setNativeValue(el, profile.previous_title)) filledCount++;
         }
         // Current Designation / Role
         else if (
@@ -1450,37 +1448,37 @@ Return ONLY a valid JSON object (no markdown formatting, no backticks) with this
           (sig.includes("current designation") || (section === "current_experience" && (sig.includes("designation") || sig.includes("title") || sig.includes("role"))) ||
            (/\bdesignation\b/i.test(sig) && !sig.includes("previous") && !sig.includes("past")))
         ) {
-          if (setNativeValue(el, profile.current_title || "Backend Developer")) filledCount++;
+          if (profile.current_title && setNativeValue(el, profile.current_title)) filledCount++;
         }
         // Start Date (Section-aware)
         else if (
           !isTextarea &&
           (sig.includes("start date") || sig.includes("from date") || sig.includes("joining date") || sig.includes("start_date") || sig.includes("start month"))
         ) {
-          let dateStr = profile.experience_start || "11/01/2025";
+          let dateStr = profile.experience_start || "";
           if (section === "highest_education") {
-            dateStr = "02/01/2025";
+            dateStr = profile.education_start || "";
           } else if (section === "second_education") {
-            dateStr = profile.undergrad_start || "08/01/2016";
+            dateStr = profile.undergrad_start || "";
           } else if (section === "previous_experience") {
-            dateStr = profile.previous_exp_start || "08/01/2025";
+            dateStr = profile.previous_exp_start || "";
           }
-          if (setNativeValue(el, formatCandidateDate(dateStr, el))) filledCount++;
+          if (dateStr && setNativeValue(el, formatCandidateDate(dateStr, el))) filledCount++;
         }
         // End Date (Section-aware)
         else if (
           !isTextarea &&
           (sig.includes("end date") || sig.includes("to date") || sig.includes("relieving date") || sig.includes("end_date") || sig.includes("completion date") || sig.includes("end month"))
         ) {
-          let dateStr = profile.experience_end || "Present";
+          let dateStr = profile.experience_end || "";
           if (section === "highest_education") {
-            dateStr = "08/01/2025";
+            dateStr = profile.education_end || profile.grad_year || "";
           } else if (section === "second_education") {
-            dateStr = profile.undergrad_end || "06/01/2020";
+            dateStr = profile.undergrad_end || profile.undergrad_grad_year || "";
           } else if (section === "previous_experience") {
-            dateStr = profile.previous_exp_end || "11/01/2025";
+            dateStr = profile.previous_exp_end || "";
           }
-          if (setNativeValue(el, formatCandidateDate(dateStr, el))) filledCount++;
+          if (dateStr && setNativeValue(el, formatCandidateDate(dateStr, el))) filledCount++;
         }
         // Qualification Year (MUST be checked before Degree/Qualification)
         else if (
@@ -1488,8 +1486,8 @@ Return ONLY a valid JSON object (no markdown formatting, no backticks) with this
           (sig.includes("qualification year") || sig.includes("passing year") || sig.includes("year of passing") ||
            sig.includes("grad year") || sig.includes("graduation year") || sig.includes("completion year"))
         ) {
-          const yr = section === "second_education" ? (profile.undergrad_grad_year || "2020") : (profile.grad_year || "2025");
-          if (setNativeValue(el, formatCandidateDate(yr, el))) filledCount++;
+          const yr = section === "second_education" ? (profile.undergrad_grad_year || "") : (profile.grad_year || "");
+          if (yr && setNativeValue(el, formatCandidateDate(yr, el))) filledCount++;
         }
         // Course / Degree Name (Text input fallback)
         else if (
@@ -1498,9 +1496,9 @@ Return ONLY a valid JSON object (no markdown formatting, no backticks) with this
           !sig.includes("year")
         ) {
           const deg = section === "second_education"
-            ? (profile.undergrad_degree || "B.Tech - Mechanical Engineering")
-            : (profile.degree || "Post Graduate Diploma in Advanced Computing (PG-DAC)");
-          if (setNativeValue(el, deg)) filledCount++;
+            ? (profile.undergrad_degree || "")
+            : (profile.degree || "");
+          if (deg && setNativeValue(el, deg)) filledCount++;
         }
         // Specialization / Major (Text input fallback)
         else if (
@@ -1508,9 +1506,9 @@ Return ONLY a valid JSON object (no markdown formatting, no backticks) with this
           (sig.includes("specialization") || sig.includes("major") || sig.includes("stream") || sig.includes("branch"))
         ) {
           const spec = section === "second_education"
-            ? (profile.undergrad_major || "Mechanical Engineering")
-            : (profile.major || "Advanced Computing / Computer Science");
-          if (setNativeValue(el, spec)) filledCount++;
+            ? (profile.undergrad_major || "")
+            : (profile.major || "");
+          if (spec && setNativeValue(el, spec)) filledCount++;
         }
         // College / Institute Name (Text input fallback)
         else if (
@@ -1518,9 +1516,9 @@ Return ONLY a valid JSON object (no markdown formatting, no backticks) with this
           (sig.includes("college") || sig.includes("institute") || sig.includes("school"))
         ) {
           const col = section === "second_education"
-            ? (profile.undergrad_school || "MIT Academy of Engineering")
-            : (profile.school || "Sunbeam Institute of Information Technology");
-          if (setNativeValue(el, col)) filledCount++;
+            ? (profile.undergrad_school || "")
+            : (profile.school || "");
+          if (col && setNativeValue(el, col)) filledCount++;
         }
         // University Name (Text input fallback)
         else if (
@@ -1528,9 +1526,9 @@ Return ONLY a valid JSON object (no markdown formatting, no backticks) with this
           sig.includes("university")
         ) {
           const uni = section === "second_education"
-            ? (profile.undergrad_university || "Savitribai Phule Pune University")
-            : (profile.university || "CDAC");
-          if (setNativeValue(el, uni)) filledCount++;
+            ? (profile.undergrad_university || profile.undergrad_school || "")
+            : (profile.university || profile.school || "");
+          if (uni && setNativeValue(el, uni)) filledCount++;
         }
         // "If Other, mention the skillset below"
         else if (
@@ -1756,21 +1754,26 @@ Return ONLY a valid JSON object (no markdown formatting, no backticks) with this
         }
         // 13. Course / Degree Name
         else if (sig.includes("degree") || (sig.includes("course") && !sig.includes("category") && !sig.includes("type"))) {
-          targets = section === "second_education"
-            ? ["b.tech", "bachelor of technology", "b.e", "bachelor of engineering", "engineering", "mechanical", "graduate", "other", "others"]
-            : ["post graduate diploma in advanced computing", "pg-dac", "post graduate diploma", "pg diploma", "diploma in advanced computing", "computer science", "information technology", "post graduate", "other", "others"];
+          const degVal = (section === "second_education" ? profile.undergrad_degree : profile.degree) || "";
+          targets = degVal
+            ? [degVal.toLowerCase(), ...degVal.toLowerCase().split(/[\s\-\(\)]+/).filter((w) => w.length > 2), "other", "others"]
+            : ["bachelor", "master", "diploma", "graduate", "other", "others"];
         }
         // 14. Qualification
         else if (sig.includes("qualification") && !sig.includes("year")) {
-          targets = section === "second_education"
-            ? ["graduation", "graduate", "bachelor", "under graduate", "degree", "other", "others"]
-            : ["post graduate", "pg diploma", "diploma", "post graduation", "master", "graduate", "other", "others"];
+          const degLow = ((section === "second_education" ? profile.undergrad_degree : profile.degree) || "").toLowerCase();
+          if (degLow.includes("master") || degLow.includes("m.tech") || degLow.includes("m.s") || degLow.includes("post graduate") || degLow.includes("pg")) {
+            targets = ["post graduate", "pg diploma", "diploma", "post graduation", "master", "graduate", "other", "others"];
+          } else {
+            targets = ["graduation", "graduate", "bachelor", "under graduate", "degree", "other", "others"];
+          }
         }
         // 15. Specialization
         else if (sig.includes("specialization") || sig.includes("major") || sig.includes("branch") || sig.includes("stream")) {
-          targets = section === "second_education"
-            ? ["mechanical engineering", "mechanical", "engineering", "other", "others"]
-            : ["advanced computing", "computer science", "information technology", "computer", "it", "other", "others"];
+          const majVal = (section === "second_education" ? profile.undergrad_major : profile.major) || "";
+          targets = majVal
+            ? [majVal.toLowerCase(), ...majVal.toLowerCase().split(/[\s\/,]+/).filter((w) => w.length > 2), "other", "others"]
+            : ["computer science", "information technology", "engineering", "other", "others"];
         }
         // 16. Education Type
         else if (sig.includes("education type")) {
@@ -1778,13 +1781,14 @@ Return ONLY a valid JSON object (no markdown formatting, no backticks) with this
         }
         // 17. Education Grade
         else if (sig.includes("grade") || sig.includes("division") || sig.includes("class")) {
-          targets = ["first class with distinction", "distinction", "first class", "first", "grade a", "a", "pass"];
+          targets = [profile.grade?.toLowerCase(), "first class with distinction", "distinction", "first class", "first", "grade a", "a", "pass"].filter(Boolean);
         }
         // 18. College / Institute Name
         else if (sig.includes("college") || sig.includes("institute") || sig.includes("school")) {
-          targets = section === "second_education"
-            ? ["mit academy of engineering", "mit", "maharashtra institute", "other", "others"]
-            : ["sunbeam institute of information technology", "sunbeam", "cdac", "c-dac", "other", "others"];
+          const schVal = (section === "second_education" ? profile.undergrad_school : profile.school) || "";
+          targets = schVal
+            ? [schVal.toLowerCase(), ...schVal.toLowerCase().split(/\s+/).filter((w) => w.length > 3), "other", "others"]
+            : ["other", "others"];
         }
         // 19. Type of Establishment
         else if (sig.includes("establishment") || sig.includes("institute type")) {
@@ -1792,13 +1796,15 @@ Return ONLY a valid JSON object (no markdown formatting, no backticks) with this
         }
         // 20. University Name
         else if (sig.includes("university")) {
-          targets = section === "second_education"
-            ? ["savitribai phule pune university", "pune university", "university of pune", "sppu", "other", "others"]
-            : ["cdac", "c-dac", "centre for development of advanced computing", "autonomous", "other", "others"];
+          const uniVal = (section === "second_education" ? (profile.undergrad_university || profile.undergrad_school) : (profile.university || profile.school)) || "";
+          targets = uniVal
+            ? [uniVal.toLowerCase(), ...uniVal.toLowerCase().split(/\s+/).filter((w) => w.length > 3), "other", "others"]
+            : ["other", "others"];
         }
         // 21. Experience / Years of Experience
         else if (sig.includes("experience") || sig.includes("years")) {
-          targets = ["1", "1+", "1 year", "1 years", "fresher"];
+          const yrsNum = (profile.years_exp || "").match(/\d+/)?.[0] || "1";
+          targets = [yrsNum, `${yrsNum}+`, `${yrsNum} year`, `${yrsNum} years`, "fresher"];
         }
         // 22. Veteran Status
         else if (sig.includes("veteran")) {
